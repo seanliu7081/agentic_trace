@@ -18,7 +18,8 @@ def implementation_hashes():
     src = Path(__file__).resolve().parent.parent
     names = [path.relative_to(src).as_posix() for path in src.glob("atrace/gcp*.py")]
     names += ["contact_contracts.py", "lrl_train/gcp_evaluation.py", "lrl_train/gcp_devices.py",
-              "lrl_train/gcp_teacher.py", "lrl_train/validate_gcp.py", "lrl_train/gcp_pilot_report.py"]
+              "lrl_train/gcp_teacher.py", "lrl_train/gcp_turn_mpc.py", "lrl_train/gcp_device_scope.py",
+              "lrl_train/validate_gcp.py", "lrl_train/gcp_pilot_report.py"]
     return {**source_hashes(), **{name: hashlib.sha256((src / name).read_bytes()).hexdigest()
                                  for name in names}}
 
@@ -35,7 +36,8 @@ def validate(checkpoint, out, n, workers, seed, sources=None, preset="smoke_door
     digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     out.mkdir(parents=True, exist_ok=True)
     signature = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()[:16]
-    output = out / f"{preset}_{digest}_{signature}_{seed}_{n}.json"
+    devices = "-".join(str(i) for i in gpus)
+    output = out / f"{preset}_{digest}_{signature}_{seed}_{n}_gpu{devices}.json"
     if output.exists():
         saved = json.loads(output.read_text())
         if not saved.get("trajectories") or Path(saved["trajectories"]).is_file():
@@ -95,15 +97,12 @@ def validate(checkpoint, out, n, workers, seed, sources=None, preset="smoke_door
                                                                min(progress), float(np.mean(progress))]
     if implementation_hashes() != sources:
         return None  # Re-evaluate on one implementation if the source changed mid-panel.
-    saved = {**metadata, "checkpoint": str(checkpoint), "sha256": digest, "implementation_sha256": sources,
-             "n_per_scenario": n, "first_seed": seed,
+    saved = {**metadata,
              "selection_protocol_version": 2, "selection_key": key, "normalized_gate_ratios": ratios,
              "drawer_p95_m": pen95, "success_on_both_angles_same_start": paired,
              "rule": "Lexicographically maximize the three ascending, capped threshold ratios (weaker door angle, slip and drawer including P95). Ties: paired angle success, mean strict success, worst and mean final physical goal progress.",
              "summary": summary, "trials": dict(by_scenario)}
-    temp = output.with_suffix(".tmp")
-    temp.write_text(json.dumps(saved, indent=2, allow_nan=False) + "\n")
-    temp.replace(output)
+    atomic_json(output, saved)
     return saved
 
 
@@ -173,7 +172,7 @@ def main():
                 from .gcp_pilot_report import write_report
                 final_path = (args.watch_run / "policy.pt").resolve()
                 final = next(r for r in results if r["checkpoint"] == str(final_path))
-                write_report(args.watch_run, best, final, args.out)
+                write_report(args.watch_run, best, final, args.out, results)
             break
         time.sleep(15)
 

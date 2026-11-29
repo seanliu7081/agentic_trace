@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .gcp_devices import parse_gpus, configure_egl_worker
+from .gcp_devices import parse_gpus, configure_egl_worker, current_egl_uuid, physical_uuids
 
 
 def source_hashes():
@@ -21,7 +21,7 @@ def source_hashes():
     files = ("atrace/gcp.py", "atrace/gcp_entry.py", "atrace/gcp_tracking.py", "atrace/gcp_labels.py",
              "atrace/robot_model.py", "atrace/geometry.py", "atrace/sim_iface.py", "lrl_train/gcp_env.py",
              "lrl_train/fast_sim.py", "lrl_train/_fast_osc.cpp", "lrl_train/_fast_osc.so",
-             "lrl_train/render.py", "lrl_train/scenes.py", "lrl_train/ucs_scenes.py",
+             "lrl_train/render.py", "lrl_train/gcp_devices.py", "lrl_train/scenes.py", "lrl_train/ucs_scenes.py",
              "lrl_train/student_obs.py", "lrl_train/sim.py", "lrl_train/eval_gcp_smoke.py")
     hashes = {f: hashlib.sha256((root/f).read_bytes()).hexdigest() for f in files}
     # Only the checkpoint loader is executed from the trainer. Its training
@@ -149,7 +149,11 @@ def play(env, actor, obs, info, mask="", film=False):
     return dict(entry=bool(info["entry_ok"]), final=trajectory[-1], trajectory=trajectory), frames
 
 
+_smoke_device_proof = None
+
+
 def trial(args):
+    global _smoke_device_proof
     kind, idx, seed, path, out, film, gpus = args
     ident = multiprocessing.current_process()._identity
     gpu = gpus[(ident[0] - 1 if ident else 0) % len(gpus)]
@@ -171,6 +175,11 @@ def trial(args):
             if prepare:
                 opts.update(kind="door", target_deg=75.)
             obs, info = env.reset(**opts)
+            if _smoke_device_proof is None or _smoke_device_proof[0] != gpu:
+                uid = current_egl_uuid()
+                if uid != physical_uuids((gpu,))[gpu]:
+                    raise RuntimeError(f"Smoke evaluator EGL device does not match physical GPU {gpu}")
+                _smoke_device_proof = (gpu, uid)
             if prepare:
                 # Select physical treatment eligibility before running the policy.
                 # Both arms of the pair inherit the entire trajectory and time budget.

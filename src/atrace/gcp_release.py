@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from .geometry import mat_to_rotvec, rotvec_to_mat
 from .gcp_tracking import _above_plane, _depth_pixels, _estimate_normals, _sample_surface, _unoccluded
@@ -271,6 +271,65 @@ def _measured_points(usable, center, rotation):
     return np.concatenate(observed) if observed else np.empty((0, 3))
 
 
+def _support_at_release(tracker):
+    """Find a measured horizontal patch beneath the last encoder-anchored footprint."""
+    surface = tracker._local_model @ tracker.anchor_rotation.T + tracker.anchor_center
+    if len(surface) < 6:
+        return None
+    spacing = cKDTree(surface).query(surface, k=3)[0][:, -1]
+    supported = surface[spacing < .020]
+    if len(supported) < 6:
+        return None
+    bottom = supported[:, 2].min()
+    xy = np.median(surface[:, :2], axis=0)
+    scene = tracker.background.data
+    near = scene[(np.linalg.norm(scene[:, :2] - xy, axis=1) < .15)
+                 & (scene[:, 2] < bottom + .008) & (scene[:, 2] > bottom - .055)]
+    if len(near) < 20:
+        return None
+    _, indices = tracker.background.query(near, k=12)
+    neighbors = scene[indices] - scene[indices].mean(axis=1, keepdims=True)
+    variances, axes = np.linalg.eigh(np.einsum("nki,nkj->nij", neighbors, neighbors))
+    horizontal = near[(np.abs(axes[:, 2, 0]) > .93) & (variances[:, 0] < .12 * variances[:, 1])]
+    edges = np.arange(bottom - .056, bottom + .012, .003)
+    density, _ = np.histogram(horizontal[:, 2], bins=edges)
+    for k in np.flatnonzero(density >= 5)[::-1]:
+        band = horizontal[np.abs(horizontal[:, 2] - (edges[k] + .0015)) < .004]
+        if len(band) < 15 or np.linalg.norm(band[:, :2] - xy, axis=1).min() > .085:
+            continue
+        extent = np.linalg.svd(band[:, :2] - band[:, :2].mean(axis=0), compute_uv=False)
+        if extent[-1] / np.sqrt(len(band)) > .012:
+            gap = bottom - np.median(band[:, 2])
+            return tracker.anchor_center[2] - max(0., gap)
+    return None
+
+
+def _planar_face_offset(tracker, clouds, views, center):
+    """Align a visible flat footprint when its interior supplies no in-plane residual."""
+    model = tracker._free_surface()
+    _, scales, axes = np.linalg.svd(model - center, full_matrices=False)
+    if scales[-1] > .10 * scales[1] or abs(axes[-1, 2]) < .85:
+        return None
+    deltas = []
+    for live, camera in zip(clouds, views):
+        if len(live) < 18 or not camera:
+            continue
+        measured = model[_unoccluded(model, camera)]
+        if len(measured) < 24:
+            continue
+        close = ((np.abs((live - center) @ axes[-1]) < .011)
+                 & (cKDTree(model[:, :2]).query(live[:, :2])[0] < .04))
+        patch = live[close]
+        if len(patch) < 24:
+            continue
+        lo, hi = np.quantile(measured[:, :2], (.03, .97), axis=0)
+        left, right = np.quantile(patch[:, :2], (.03, .97), axis=0)
+        ratio = (right - left) / np.maximum(.004, hi - lo)
+        if np.all((ratio > .70) & (ratio < 1.35)):
+            deltas.append(.5 * (left + right - lo - hi))
+    return np.median(deltas, axis=0) if deltas else None
+
+
 def _fit_reference(tracker, clouds, camera_views):
     usable = []
     for ref, live, views in zip(tracker.reference_surfaces, clouds, camera_views):
@@ -283,7 +342,9 @@ def _fit_reference(tracker, clouds, camera_views):
     start = tracker.center0 + tracker.translation
     center, rotation = start.copy(), tracker.rotation.copy()
     canonical = np.concatenate([ref.points for ref in tracker.reference_surfaces])
-    if _anchor_consistent(tracker, usable):
+    height = getattr(tracker, "release_floor_height", None)
+    if ((height is None or abs(height - tracker.anchor_center[2]) < .005)
+            and _anchor_consistent(tracker, usable)):
         center, rotation = tracker.anchor_center.copy(), tracker.anchor_rotation.copy()
         tracker.observed = _measured_points(usable, center, rotation)
         tracker.visible = len(tracker.observed) >= 6
@@ -332,6 +393,8 @@ def _fit_reference(tracker, clouds, camera_views):
         anchor_weight = np.array([.6, .6, height_weight, .45, .45, .18])
         anchor_offset = np.r_[center - tracker.anchor_center,
                               mat_to_rotvec(rotation @ tracker.anchor_rotation.T)]
+        if height is not None:
+            anchor_offset[2] = center[2] - height
         jtw = jacobian.T * weights
         step = np.linalg.solve(jtw @ jacobian + np.diag(regularizer + anchor_weight + ray_weight),
                                jtw @ residual - regularizer * np.r_[center - start, accumulated_angle]
@@ -349,10 +412,107 @@ def _fit_reference(tracker, clouds, camera_views):
         tracker.rotation, tracker.translation = rotation, center - tracker.center0
 
 
+def _horizontal_rim(points, reference=None, predicted=None):
+    """Fit the boundary of a measured level face, rejecting incomplete or noncircular contours."""
+    if reference is not None:
+        radius = reference[1]
+        points = points[np.linalg.norm(points[:, :2] - predicted[:2], axis=1) < radius + .028]
+    if len(points) < 35:
+        return None
+    z = np.quantile(points[:, 2], .90)
+    if reference is not None and abs(z - reference[0][2]) > .010:
+        return None
+    layer = points[np.abs(points[:, 2] - z) < .0027]
+    if len(layer) < 30:
+        return None
+    try:
+        xy = layer[ConvexHull(layer[:, :2]).vertices, :2]
+    except QhullError:
+        return None
+    if len(xy) < 12:
+        return None
+    relative = xy - xy.mean(axis=0)
+    design = np.column_stack((2. * relative, np.ones(len(xy))))
+    center = xy.mean(axis=0) + np.linalg.lstsq(design, (relative**2).sum(axis=1), rcond=None)[0][:2]
+    for _ in range(4):
+        vectors = xy - center
+        lengths = np.linalg.norm(vectors, axis=1)
+        radius = np.median(lengths) if reference is None else reference[1]
+        residual = lengths - radius
+        directions = vectors / np.maximum(lengths[:, None], .0001)
+        jacobian = np.column_stack((directions, np.ones(len(xy)))) if reference is None else directions
+        weights = np.minimum(1., .0018 / np.maximum(np.abs(residual), 1e-5))
+        center += np.linalg.lstsq(jacobian * weights[:, None], residual * weights, rcond=None)[0][:2]
+    vectors = xy - center
+    inliers = np.abs(np.linalg.norm(vectors, axis=1) - radius) < .003
+    angles = np.arctan2(vectors[inliers, 1], vectors[inliers, 0])
+    sectors = np.unique(np.floor((angles + np.pi) * 6. / np.pi).astype(int) % 12)
+    if inliers.mean() < .73 or len(sectors) < 7 or not .014 < radius < .13:
+        return None
+    return np.r_[center, np.median(layer[:, 2])], radius
+
+
+def _cap_remains_visible(top, radius, points, camera_views):
+    """Check that a previously measured circular face still occupies the same depth rays."""
+    distance = np.linalg.norm(points[:, :2] - top[:2], axis=1)
+    cap = (np.abs(points[:, 2] - top[2]) < .0045) & (distance < radius + .020)
+    if cap.sum() < 8 or np.mean(distance[cap] > radius + .004) > .10:
+        return False
+    probes = top + np.concatenate([fraction * radius * _DIRECTIONS[:24] for fraction in (.35, .70, .93)])
+    matched = missing = 0
+    for views in camera_views:
+        if not views:
+            continue
+        pixels, depth, valid = _depth_pixels(probes, views[0])
+        uv, idx = np.unique(pixels[valid], axis=0, return_index=True)
+        difference = views[0][0][uv[:, 1], uv[:, 0]] - depth[valid][idx]
+        matched += np.count_nonzero(np.abs(difference) < .006)
+        missing += np.count_nonzero(difference > .010)
+    return matched >= 8 and missing <= max(2, .12 * matched)
+
+
+def _align_supported_rim(tracker, clouds, camera_views):
+    """A horizontal face's visible perimeter constrains translation independently of yaw."""
+    if not hasattr(tracker, "handoff_rim"):
+        tracker.handoff_rim = _horizontal_rim(tracker.model) if getattr(tracker, "support_z", None) is not None else None
+    rim = tracker.handoff_rim
+    if rim is None or np.linalg.norm(tracker.translation) < .006 or tracker.rotation[2, 2] < .93:
+        return
+    predicted = tracker.transform(rim[0])
+    if abs(predicted[2] - rim[0][2]) > .023:
+        return
+    points = np.concatenate(clouds)
+    measured = _horizontal_rim(points, rim, predicted)
+    if measured is not None:
+        tracker.last_visible_rim = measured[0]
+    else:
+        last = getattr(tracker, "last_visible_rim", None)
+        if last is None or not _cap_remains_visible(last, rim[1], points, camera_views):
+            return
+    correction = tracker.last_visible_rim - predicted
+    # Fuse the contour with registration, bounding the effect of a partial rim.
+    tracker.translation += correction * min(.75, .010 / max(np.linalg.norm(correction), 1e-8))
+
+
 def register_surfaces(tracker, clouds, camera_views):
     start = tracker.center0 + tracker.translation
     old_rotation = tracker.rotation.copy()
+    ticks = getattr(tracker, "free_release_ticks", None)
+    if ticks is not None:
+        # Opening above a shelf can expose a lower plane through the opening.
+        # Infer settling only when the early ungrasped depth registrations
+        # independently moved the body away from its last encoder anchor.
+        if ticks == 4 and np.linalg.norm(start - tracker.anchor_center) > .0025:
+            tracker.release_floor_height = _support_at_release(tracker)
+        tracker.free_release_ticks += 1
     _fit_reference(tracker, clouds, camera_views)
+    if ticks is not None and ticks >= 4:
+        height = tracker.release_floor_height
+        if height is not None:
+            tracker.translation[2] += np.clip(height - tracker.center0[2] - tracker.translation[2], -.006, .006)
+        offset = _planar_face_offset(tracker, clouds, camera_views, tracker.center0 + tracker.translation)
+        if offset is not None:
+            tracker.translation[:2] += np.clip(.65 * offset, -.008, .008)
     if not tracker.visible or not any(camera_views):
         tracker.previous_depth_patches = ()
         return
@@ -383,6 +543,8 @@ def register_surfaces(tracker, clouds, camera_views):
                 delta *= np.clip((supported + .004) / length, 0., 1.)
                 tracker.translation = start - tracker.center0 + delta
                 corrected = True
+    if tracker.visible:
+        _align_supported_rim(tracker, clouds, camera_views)
     center = tracker.center0 + tracker.translation
     surface = tracker._free_surface()
     patches, measured = [], []

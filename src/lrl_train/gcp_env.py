@@ -25,6 +25,7 @@ from atrace.geometry import frame_from_axes, mat_to_rotvec, rotvec_to_mat
 from . import scenes, ucs_scenes
 from .fast_sim import FastSimRobot
 from .gcp_teacher import GripRollout
+from .gcp_turn_mpc import RotaryMPC
 from .render import Cameras, HEAD, WRIST, backproject
 from .sim import StageSim
 from .student_obs import SensorModel
@@ -276,14 +277,18 @@ def _door_push_close(layout_seed):
 def _joint_target(part, start, delta):
     lo, hi = sorted(part.range)
     end = start + delta
-    if not (np.isfinite(delta) and abs(delta) > 1e-9 and lo - 1e-7 <= end <= hi + 1e-7):
+    if not (lo - 1e-7 <= start <= hi + 1e-7 and lo - 1e-7 <= end <= hi + 1e-7 and abs(delta) > 1e-9):
         raise ValueError(f"Requested travel {delta} from {start} exceeds joint range {part.range} or is zero")
     return float(end)
 
 
+def _drawer_can_pull(part):
+    return part.handle_point_b is not None and part.protrusion > .012 and 2 * min(part.handle_half) < .065
+
+
 def _drawer_command(rng, part, initial_fraction, delta):
     travel = part.open - part.closed
-    handled = part.handle_point_b is not None and part.protrusion > .012 and 2 * min(part.handle_half) < .065
+    handled = _drawer_can_pull(part)
     if initial_fraction is None and delta is not None:
         initial_fraction = 0. if delta * travel > 0. else 1.
     if initial_fraction is None:
@@ -581,7 +586,7 @@ class GCPEnv:
             if push_without_grip:
                 point = _supported_face_point(m, d, self.bid, p, self.jaw_geometry["finger_y"]+.003)
                 self.hint_local = d.xmat[self.bid].reshape(3, 3).T @ (point - self.target_pos())
-            elif door_push_close:
+            elif door_push_close and p.handle_point_b is None:
                 self.hint_local = p.face_point_b + p.face_normal_b * (p.protrusion + .003)
             else:
                 self.hint_local = p.handle_point_b.copy() if p.handle_point_b is not None else p.face_point_b.copy()
@@ -1305,7 +1310,7 @@ class GCPEnv:
             observed = self.tracker.observed
         hint = self.tracker.transform(self.hint_world)
         if initialize:
-            carried = self.contract.carried_at_entry and self.entry_ok
+            carried = self.contract.carried_at_entry and (not legacy or self.entry_ok)
             pad_z = self.jaw_geometry["pad_z"]
             self.grip_observer = GripStateObserver(pad_z,self.jaw_geometry["pad_y"],carried,legacy=legacy)
             self.grip_site0_world = p+R[:,2]*np.mean(pad_z) if carried else self.hint_world.copy()
@@ -1313,9 +1318,23 @@ class GCPEnv:
         # A smooth knob can be seen between the pads even when depth cannot
         # resolve its rotation about the symmetry axis.
         site_visible = self.tracker.visible if legacy else len(self.tracker.observed) >= 6
-        self.sensed_hold = self.grip_observer.update(self.requested_width,self.fast_rb.finger_opening(),
-                                                      R.T@(site-p),site_visible)
-        self.tracker.record_grip(self.sensed_hold and (self.free or not legacy),R,p)
+        observed_eef = ((observed-p) @ R if not legacy and site_visible
+                        and not self.grip_observer.held else None)
+        reference_eef = None
+        if not legacy and self.axis.any() and not self.grip_observer.held:
+            # Same handoff depth template as the tracker, in the measured
+            # finger frame. An oblique camera may lose a pad edge during closure.
+            reference_eef = ((self.tracker._model_at([self.tracker.progress_value])[0]-p) @ R
+                             if site_visible else np.empty((0, 3)))
+        encoder_hold = self.grip_observer.update(self.requested_width, self.fast_rb.finger_opening(),
+                                                 R.T @ (site-p), site_visible, observed_eef=observed_eef,
+                                                 reference_eef=reference_eef)
+        pad_candidate = (reference_eef is not None and
+                         getattr(self.grip_observer, "pad_evidence_age", 100) <= 8 and
+                         abs(self.fast_rb.finger_opening() - self.grip_observer.pad_evidence_width) <= .006 and
+                         self.fast_rb.finger_opening() - self.requested_width > .0025)
+        self.tracker.record_grip(encoder_hold and (self.free or not legacy), R, p, pad_candidate=pad_candidate)
+        self.sensed_hold = encoder_hold and not getattr(self.tracker, "grip_slipped", False)
         payload = np.zeros((128,4),np.float32)
         if self.free and self.sensed_hold:
             if self.frozen_payload is None and len(observed)>=3:
@@ -1407,16 +1426,90 @@ class GCPEnv:
                 np.cross(self.axis,self.hint_world-self.anchor)))
         return abs(c.target_trans_m-linear)
 
-    def _goal(self):
+    def _on_target_support(self):
+        geoms = self.d.contact.geom[:self.d.ncon]
+        return bool(np.any((self.target_g[geoms[:, 0]] & self.support_g[geoms[:, 1]]) |
+                           (self.target_g[geoms[:, 1]] & self.support_g[geoms[:, 0]])))
+
+    def _at_target(self):
+        """Geometry of the contract, independently of the gripper's current state."""
         c = self.contract
-        ok = c.goal_reached(*self.progress(),self.Rref.T@(self.target_pos()-self.reference),self.facts["firm"])
-        if self.kind == "place":
-            ok = ok and self.d.xmat[self.bid].reshape(3,3)[2,2]>.90 and self.facts["separation_m"]>.035
-            # The object must rest on the intended support.
-            geoms = self.d.contact.geom[:self.d.ncon]
-            ok = ok and np.any((self.target_g[geoms[:,0]] & self.support_g[geoms[:,1]]) |
-                               (self.target_g[geoms[:,1]] & self.support_g[geoms[:,0]]))
-        return bool(ok and self.entry_ok)
+        position = self.Rref.T @ (self.target_pos() - self.reference)
+        if not c.goal_reached(*self.progress(), position, holding_now=c.want_held_end > 0):
+            return False
+        if c.carried_at_entry and self.d.xmat[self.bid].reshape(3, 3)[2, 2] <= .90:
+            return False
+        if c.carried_at_entry or (self.preset == "all_5_families" and self.free and c.want_held_end < 0):
+            return self._on_target_support()
+        return True
+
+    def _goal(self, at_target=None):
+        c, facts = self.contract, self.facts
+        if not self.entry_ok or bool(facts["firm"]) != (c.want_held_end > 0):
+            return False
+        if c.carried_at_entry and facts["separation_m"] <= .035:
+            return False
+        if self.preset == "all_5_families" and c.want_held_end < 0 and (facts["left_target"] or facts["right_target"]):
+            return False
+        return self._at_target() if at_target is None else at_target
+
+    def _release_potential(self, at_target):
+        """Bounded credit for opening loaded pads, clearing both, then withdrawing."""
+        if not at_target or self.contract.want_held_end > 0:
+            return 0.
+        solid = (self.m.geom_contype | self.m.geom_conaffinity) != 0
+        targets = np.flatnonzero(self.grasp_g & solid)
+        clearance = .004
+        free_pads = 0.
+        for key, finger in (("left_target", self.left_g), ("right_target", self.right_g)):
+            if self.facts[key]:
+                continue
+            distance = min((mujoco.mj_geomDistance(self.m, self.d, pad, target, clearance, None)
+                            for pad in np.flatnonzero(finger & solid) for target in targets), default=clearance)
+            free_pads += .5 * np.clip(distance / clearance, 0., 1.)
+        opening = np.clip(self.facts["width_m"] / .08, 0., 1.)
+        # Saturate the opening credit once both fingers have cleared the target.
+        potential = .60 * (free_pads + (1. - free_pads) * .65 * opening)
+        if self.contract.carried_at_entry:
+            potential += 8. * min(self.facts["separation_m"], .035)
+        return float(potential)
+
+    def _mechanism_pull(self):
+        """Opening follows the part's own joint convention, including mirrored doors."""
+        delta = self.contract.target_rot_rad if self.hinge else self.contract.target_trans_m
+        return delta * (self.part.open - self.part.closed) > 0.
+
+    def imitation_metadata(self, expert):
+        """Privileged labels for this command and pre-action state in all-five training."""
+        mode = self.kind
+        if mode in ("door", "drawer"):
+            mode += "_pull" if self._mechanism_pull() else "_push"
+        requested_width = .04 * (float(expert[7]) + 1.)
+        releasing = self.teacher_release_pending and requested_width > self.facts["width_m"] + .002
+        if self.contract.want_held_end < 0 and (self._at_target() or releasing):
+            phase = "release"
+        elif self.slip_lost and not self.regrasped:
+            phase = "recovery"
+        elif self.surface_push or mode == "door_push":
+            phase = "face_loaded" if self.facts["push_face_loaded"] else "face_approach"
+        elif self.facts["firm"]:
+            phase = "grasp_loaded"
+        elif (self.facts["separation_m"] < .025 and
+              (requested_width < .04 or requested_width < self.facts["width_m"] - .002)):
+            phase = "grasp_acquisition"
+        else:
+            phase = "approach"
+        return mode, phase
+
+    def _first_grasp_reward(self, at_target):
+        if (self.first_grasp_credited or self.grasp_streak < 3 or self.part is None
+                or self.surface_push or self.contract.carried_at_entry
+                or (self.kind != "turn" and not self._mechanism_pull())):
+            return 0.
+        # Settling a grasp at the goal consumes the event too. Carrying the
+        # mechanism away from its goal cannot turn that old grasp into a bonus.
+        self.first_grasp_credited = True
+        return 0. if at_target else .30
 
     @staticmethod
     def _new_reward_counts():
@@ -1587,6 +1680,8 @@ class GCPEnv:
         self.steps = self.good_steps = self.release_left = self.grasp_streak = 0
         self.turn_rollout = None
         self.teacher_load, self.teacher_load_step = None, -100
+        self.teacher_last_side_load = None
+        self.teacher_axial_needed, self.teacher_rotary_mpc = None, None
         self.slip_injected = self.slip_lost = self.regrasped = self.before_slip_held = False
         self.grasp_latched = self.facts["firm"]
         self.last_secure_grasp = -1000
@@ -1596,6 +1691,10 @@ class GCPEnv:
         self.max_pen_m = max(self.scan_penetration(),self.entry_payload_pen)
         self.progress_error = self._target_distance()
         self.center_potential = self._centered_state()[0] if self.reward_mode=="centered" else 0.
+        if self.preset == "all_5_families":
+            self.release_potential = self._release_potential(self._at_target())
+            self.first_grasp_credited = False
+            self.teacher_grip_seated = False
         self.slip_peak_gap = 0.
         self.slip_policy_opened = self.causal_recovered = False
         self.reward_counts = self._new_reward_counts()
@@ -1721,10 +1820,22 @@ class GCPEnv:
         step_pen = max(self.scan_penetration(),rb.last_substep_max_pen_m if self.entry_ok else 0.)
         self.max_pen_m = max(self.max_pen_m,step_pen)
         error = self._target_distance()
-        reward = 45.*(self.progress_error-error)+3.*np.clip(old_gap-self.facts["separation_m"],-.015,.015)
+        at_target = None
+        approach = 3.*np.clip(old_gap-self.facts["separation_m"],-.015,.015)
+        if self.preset == "all_5_families":
+            at_target = self._at_target()
+            potential = self._release_potential(at_target)
+            contact_reward = potential - self.release_potential
+            self.release_potential = potential
+            if not at_target and not held:
+                contact_reward += approach
+            contact_reward += self._first_grasp_reward(at_target)
+        else:
+            contact_reward = approach
+        reward = 45.*(self.progress_error-error) + contact_reward
         reward -= .004 + .08*min(5.,max(0.,step_pen-.001)*1000.)
         self.progress_error = error
-        self.good_steps = self.good_steps+1 if self._goal() else 0
+        self.good_steps = self.good_steps+1 if self._goal(at_target) else 0
         counts = self.reward_counts
         counts["goal_entries"] += int(self.good_steps==1)
         counts["goal_dwell_steps"] += int(self.good_steps>0)
@@ -1764,7 +1875,72 @@ class GCPEnv:
             self.buffer = (self.buffer+[shot])[-16:]
         return self.obs,float(reward),bool(done),self._info()
 
+    def _mechanism_entry_width(self, target, tcp, rotation, tolerance):
+        """Keep the approach open until the opposed pads can straddle the target section."""
+        across, along, depth = np.abs(rotation.T @ (target - tcp))
+        half_width = min(self.part.handle_half)
+        # The narrow section of a bar, or the whole diameter of a knob, must fit
+        # through the open tips. A partly closed hand must open before reseating.
+        aperture = self.fast_rb.finger_opening()
+        fits = across + half_width + .001 <= .5 * aperture
+        aligned = along <= tolerance + .004 and depth <= tolerance
+        # At a student handoff the closing pads may already surround the
+        # section; its actual thickness can be smaller than the handle box.
+        # Opposed contact, or a pad touching while the centre still lies
+        # between the measured pad faces, supports continued closure.
+        touching = self.facts["left_target"] or self.facts["right_target"]
+        surrounded = (self.facts["firm"] or
+                      (touching and aperture > .005 and across < .5 * aperture - .0015))
+        if self.teacher_grip_seated:
+            # Use a slightly larger exit region while the fingers travel. Their
+            # measured aperture necessarily shrinks below the pre-shape clearance.
+            self.teacher_grip_seated = bool(across <= tolerance + .004 and along <= tolerance + .008
+                                            and depth <= tolerance + .004)
+        elif (fits or surrounded) and aligned and across <= tolerance:
+            self.teacher_grip_seated = True
+        return 0. if self.teacher_grip_seated else .08
+
+    def teacher_query_view(self, workspace=None):
+        """Branch demonstration latches and planner scratch without copying the scene."""
+        view = copy.copy(self)
+        view.turn_rollout = None
+        view.teacher_rotary_mpc = copy.deepcopy(getattr(self, "teacher_rotary_mpc", None))
+        view.teacher_axial_needed = getattr(self, "teacher_axial_needed", None)
+        view._teacher_workspace = workspace
+        return view
+
     def expert_action(self):
+        if self.preset == "all_5_families" and self.kind == "turn" and self.entry_ok:
+            if self.teacher_axial_needed is None:
+                # A smooth axial cylinder provides no depth edge for rotation.
+                # Ask for a more costly search only when an actual simulated
+                # pinch cannot make enough progress before the release dwell.
+                ids = np.flatnonzero(self.grasp_g)
+                smooth = (len(ids) == 1 and self.m.geom_type[ids[0]] == mujoco.mjtGeom.mjGEOM_CYLINDER
+                          and not self.tracker.visible
+                          and np.linalg.norm(np.cross(self.axis, self.p_contact()-self.anchor)) < .002)
+                remaining = abs(self.contract.target_rot_rad - self.progress()[1])
+                self.teacher_axial_needed = bool(smooth and remaining > 2*self.contract.rot_tolerance
+                                                 and self._turn_planner().axial_stall(self))
+            if self.teacher_axial_needed:
+                if self.teacher_rotary_mpc is None:
+                    if abs(self.contract.target_rot_rad - self.progress()[1]) <= .98*self.contract.rot_tolerance:
+                        return self._geometric_expert_action()
+                    if not (self.sensed_hold and self.facts["firm"]):
+                        return RotaryMPC.preshape(self, self._geometric_expert_action())
+                    self.teacher_rotary_mpc = RotaryMPC.acquire(self)
+                action = self.teacher_rotary_mpc.action(self, self._turn_planner())
+                self.teacher_release_pending = self.teacher_rotary_mpc.releasing
+                return action
+        return self._geometric_expert_action()
+
+    def _turn_planner(self):
+        if self.turn_rollout is None:
+            workspace = getattr(self, "_teacher_workspace", None)
+            self.turn_rollout = workspace.for_env(self) if workspace is not None else GripRollout(self)
+        return self.turn_rollout
+
+    def _geometric_expert_action(self):
         """Privileged geometric proposal for collecting training demonstrations.
 
         No task-specific thresholds enter deployed actor inference or evaluation.
@@ -1828,7 +2004,10 @@ class GCPEnv:
             target = (h - self.contact_R[:, 2]*np.mean(self.jaw_geometry["pad_z"])
                       if self.free else h)
             gap = np.linalg.norm(target-p)
-            width = .08 if gap>.012 else 0.
+            if self.preset == "all_5_families" and self.part is not None:
+                width = self._mechanism_entry_width(target, p, R, .012)
+            else:
+                width = .08 if gap>.012 else 0.
         else:
             # Contact tracking with look-ahead small enough to stay on a hinge.
             if self.hinge:
@@ -1876,6 +2055,20 @@ class GCPEnv:
         body = self.d.xmat[self.bid].reshape(3, 3)
         pose = rotvec_to_mat(self.axis * angle) @ self.contact_R
         closing = self.contract.target_rot_rad * (self.part.open-self.part.closed) < 0.
+        if closing and self.contract.want_held_end < 0:
+            # A face push cannot pull back an overshoot. Unload the force while
+            # the moving panel can coast into the tolerance band.
+            sign = np.sign(self.contract.target_rot_rad)
+            left, speed = sign * error, sign * rate
+            tolerance = self.contract.rot_tolerance
+            self.teacher_release_pending = (left < .40*tolerance + .12*max(0., speed) or
+                                           (self.teacher_release_pending and left < .90*tolerance))
+        elif self.contract.want_held_end < 0 and abs(error) < .54*self.contract.rot_tolerance and abs(rate) < .27:
+            if not self.teacher_release_pending:
+                self.teacher_release_width = self.fast_rb.finger_opening()
+            self.teacher_release_pending = True
+        elif abs(error) > .8*self.contract.rot_tolerance:
+            self.teacher_release_pending = False
         if closing:
             # The hint may stand in front of a panel. Apply pressure to the
             # actual face through closure, even when the goal is close.
@@ -1901,13 +2094,7 @@ class GCPEnv:
                 width = 0.
             else:
                 target = point + .003*pose[:, 2]
-                width = .08 if np.linalg.norm(tcp-target) > .015 else 0.
-            if abs(error) < .54*self.contract.rot_tolerance and abs(rate) < .27:
-                if not self.teacher_release_pending:
-                    self.teacher_release_width = self.fast_rb.finger_opening()
-                self.teacher_release_pending = True
-            elif abs(error) > .8*self.contract.rot_tolerance:
-                self.teacher_release_pending = False
+                width = self._mechanism_entry_width(target, tcp, rotation, .015)
             # Match wrist transport to the motion admitted by entry. A
             # straight passage keeps the forearm level; an unobstructed arc
             # carries both opposed pads with the part. A rail with rolling
@@ -1922,21 +2109,24 @@ class GCPEnv:
                 follow = float(self.axis @ UP)**2
             lead = ahead if self.teacher_contact_acquired and not self.teacher_release_pending else 0.
             pose = rotvec_to_mat(self.axis*follow*(angle+lead)) @ self.contact_R
-            if self.teacher_release_pending:
-                width = .08
-                target = point - .04*pose[:, 2]
-                # A withdrawing finger still loads a vertical hinge until the
-                # measured aperture clears the section at the current pose.
-                if (abs(self.axis @ UP) > .5 and
-                        self.fast_rb.finger_opening() < self.teacher_release_width + .012):
-                    target = point
-                if abs(self.axis @ UP) < .5:
-                    # Leave clearance around the actual loaded grasp, including
-                    # oblique contacts that span more than the nominal section.
-                    width = min(.08, max(.008 + 2*min(self.part.handle_half),
-                                         self.teacher_release_width + .006))
-                    target = point
         translation = rotation.T @ (target-tcp) / .008
+        if self.teacher_release_pending:
+            width = .08
+            if closing:
+                # Retract normal to the panel at the point of contact. Moving to
+                # its centre while opening can load the face or hook a projection.
+                outward = body @ self.part.face_normal_b
+                surface = self.target_pos() + body @ self.part.face_point_b
+                clearance = self.part.protrusion + .05 - (tcp - surface) @ outward
+                target = tcp + max(0., clearance)*outward
+                pose = rotation
+            else:
+                # Open around the measured grasp before pulling a loaded finger
+                # across the handle.
+                clear = self.fast_rb.finger_opening() >= min(.075, self.teacher_release_width + .010)
+                target = point - .045*pose[:, 2] if clear else tcp
+            retreat = rotation.T @ (target - self.core.p_des)
+            translation = retreat / max(.008, np.linalg.norm(retreat))
         if (not closing and self.entry_hypothesis != "arc" and self.teacher_contact_acquired
                 and not self.teacher_release_pending and abs(error) > .20):
             # A wrist allowed to roll cannot transmit the full rigid-arc moment.
@@ -1958,9 +2148,7 @@ class GCPEnv:
         goal = self.reference + self.Rref @ self.contract.goal_region_ref
         delta = goal - self.target_pos()
         horizontal = np.linalg.norm(delta[:2])
-        contacts = self.d.contact.geom[:self.d.ncon]
-        on_floor = np.any((self.target_g[contacts[:, 0]] & self.support_g[contacts[:, 1]]) |
-                          (self.target_g[contacts[:, 1]] & self.support_g[contacts[:, 0]]))
+        on_floor = self._on_target_support()
         vertical = self.d.xmat[self.bid].reshape(3, 3)[:, 2]
         # Keep the payload level throughout transport so its high side does
         # not catch the ceiling while the pads advance into the opening.
@@ -2072,16 +2260,16 @@ class GCPEnv:
         rotation = R.T @ mat_to_rotvec(self.contact_R @ self.core.R_des.T) / np.deg2rad(4.5)
         return np.clip(np.r_[translation, rotation, 1., -.66], -1., 1.).astype(np.float32)
 
-    def counterfactual_expert(self):
+    def counterfactual_expert(self, *, with_metadata=False, workspace=None):
         """An optional second imitation label for the exact same training observation.
 
-        Only the commanded angular header changes. Its original live depth
-        registration error is preserved in the counterfactual remaining angle.
+        Only the commanded travel slot changes. Its original live depth
+        registration error is preserved in the counterfactual remaining travel.
         The shallow view shares read-only simulation/sensor data; the new
         contract and the teacher's release latch are privately owned.
         """
         if self.preset == "all_5_families":
-            return self._joint_counterfactual()
+            return self._joint_counterfactual(with_metadata=with_metadata, workspace=workspace)
         if (self.evaluation or not self.entry_ok or not self.hinge or self.contract.family!="push_pull"
                 or self.horizon-self.steps<20):
             return None
@@ -2091,7 +2279,7 @@ class GCPEnv:
         if not 25. <= actual * sign <= 55.:
             return None
         goals = sign * np.deg2rad([40., 75.])
-        if self.preset == "smoke_door_drawer" and np.min(np.abs(goals-original)) > 1e-6:
+        if np.min(np.abs(goals-original)) > 1e-6:
             return None
         lo, hi = sorted(self.part.range)
         eligible = [goal for goal in goals if abs(goal-original) > 1e-6
@@ -2107,14 +2295,14 @@ class GCPEnv:
         view.teacher_release_pending = False
         return header,view.expert_action()
 
-    def _joint_counterfactual(self):
+    def _joint_counterfactual(self, *, with_metadata=False, workspace=None):
         if self.evaluation or not self.entry_ok or self.part is None or self.horizon-self.steps < 15:
             return None
         contract = self.contract
         field = "target_rot_rad" if self.hinge else "target_trans_m"
         original = getattr(contract, field)
         sign = np.sign(original)
-        if sign == 0. or (not self.hinge and self.part.handle_point_b is None):
+        if sign == 0. or (not self.hinge and not _drawer_can_pull(self.part)):
             return None
         actual = self.progress()[int(self.hinge)] * sign
         tolerance = contract.rot_tolerance if self.hinge else contract.trans_tolerance
@@ -2123,31 +2311,45 @@ class GCPEnv:
         limit = max((q - self.initial_joint) * sign for q in self.part.range)
         # At a meaningful decision state, pair reaching a nearby stop with
         # continuing toward the far end. Keep both directives physically legal.
-        far = min(limit, np.deg2rad(85.)) if self.hinge else limit
-        if actual > far or far-actual < 2. * tolerance:
-            return None
+        far = min(limit, np.deg2rad(80.)) if self.hinge else limit
         short = actual
-        if self.hinge and self.contract.family == "turn" and short < np.deg2rad(25.):
+        if self.contract.family == "turn":
+            span = abs(self.part.range[1] - self.part.range[0])
+            far = min(limit, np.deg2rad(85.), .80*span)
+            if short < max(np.deg2rad(25.), .30*span):
+                return None
+        if far-short < 2.*tolerance:
             return None
         alternate = sign * (short if abs(abs(original)-short) >= 2.*tolerance else far)
         if abs(alternate-original) < 2.*tolerance:
             return None
-        view = copy.copy(self)
+        view = self.teacher_query_view(workspace)
         view.contract = copy.copy(contract)
         setattr(view.contract, field, float(alternate))
         view.teacher_release_pending = False
-        view.teacher_load, view.teacher_load_step = None, -100
+        view.teacher_load_step = -100
+        if view.teacher_rotary_mpc is not None:
+            # The other extent shares the physical pinch and its reference
+            # pose. It must decide its own brake/release and candidate action.
+            view.teacher_rotary_mpc.releasing = False
+            view.teacher_rotary_mpc.last_search = -100
+        elif abs(alternate - self.progress()[int(self.hinge)]) <= tolerance:
+            view.teacher_axial_needed = False
         # The actor's real tracker error remains present; only the supplied
         # command delta changes. No alternative rollout is stepped or rendered.
         header = self.obs["goal"].copy()
         header[6 if self.hinge else 5] += alternate - original
-        return header, view.expert_action()
+        expert = view.expert_action()
+        if with_metadata:
+            return header, expert, view.imitation_metadata(expert)
+        return header, expert
 
     def _regulate_turn_rate(self, action, rotation, contact, angle):
         """Recover a slowing grip without accumulating unsupported wrist rotation."""
         pad_loaded = (self.facts["left_target"] or self.facts["right_target"]) and self.command_width < .025
         if self.teacher_release_pending or action[7] > .8 or not (self.grasp_latched or self.sensed_hold or pad_loaded):
             self.teacher_load, self.teacher_load_step = None, -100
+            self.teacher_last_side_load = None
             return
         error = self.contract.target_rot_rad - angle
         distance = abs(error)
@@ -2155,8 +2357,12 @@ class GCPEnv:
         direction = np.sign(error)
         speed = direction * self.d.qvel[self.ss._adr(self.part.joint)[1]]
         frames_left = self.horizon - self.steps
-        # Reserve two intervals to open the fingers and ten to settle at the goal.
-        drive_time = max(DT, (frames_left - 12)*DT)
+        arm = np.linalg.norm(np.cross(self.axis, contact - self.anchor))
+        eccentric = arm > .5*self.fast_rb.finger_opening() + .008
+        # A lever swept by a pad needs time to unload the moment, clear its
+        # sidewall, and then dwell. A centred pinch can open in place.
+        reserve = 22 if eccentric and self.kind == "turn" else 12
+        drive_time = max(DT, (frames_left - reserve)*DT)
         if distance < .98*tolerance:
             coast = max(0., speed)*min(.12, DT*frames_left)
             if distance > coast and (distance - .6*tolerance > speed*drive_time or frames_left < 20):
@@ -2165,8 +2371,7 @@ class GCPEnv:
                 action[3:6] = 0.
                 action[7] = 1.
             return
-        arm = np.linalg.norm(np.cross(self.axis, contact - self.anchor))
-        if arm > .5*self.fast_rb.finger_opening() + .008:
+        if eccentric:
             # An eccentric contact already has a usable tangential moment arm.
             # Keep following its arc. Any extra angular command must fit inside
             # the available wrist-to-shaft displacement, including stored lead.
@@ -2177,22 +2382,25 @@ class GCPEnv:
                 lead = self.core.retention * (self.axis @ mat_to_rotvec(self.core.R_des @ rotation.T))
                 scale = np.deg2rad(4.5)
                 omega = rotation @ (action[3:6]/max(1., np.linalg.norm(action[3:6])))
-                budget = .07 - direction*(twist + lead + scale*(self.axis @ omega))
+                limit = .105 if self.kind == "turn" else .07
+                budget = limit - direction*(twist + lead + scale*(self.axis @ omega))
                 extra = min(.24, 2.*deficit, max(0., budget))
                 action[3:6] = np.clip(action[3:6]+rotation.T @ (self.axis*direction*extra)/scale, -1., 1.)
             # A single pad can push against the wrong side of an offset lever.
             # Keep the current arc while measured travel can still reach the goal.
-            if speed > .02 and speed*drive_time > .85*max(0., distance-.055):
+            travel = max(0., distance-.055)
+            if speed > .02 and speed*drive_time > (travel if self.kind == "turn" else .85*travel):
                 return
         remaining = (frames_left - 15)*DT
         if remaining > .01 and max(0., speed)*remaining > 1.15*max(0., distance-.055):
             self.teacher_load = None
             return
-        if self.turn_rollout is None:
-            self.turn_rollout = GripRollout(self)
+        self._turn_planner()
         if self.teacher_load is None or self.steps-self.teacher_load_step >= 4:
-            self.teacher_load = self.turn_rollout.select(self, action)
+            self.teacher_load = self.turn_rollout.select(self, action, self.teacher_last_side_load)
             self.teacher_load_step = self.steps
+            if self.teacher_load is not None and self.teacher_load[0]:
+                self.teacher_last_side_load = self.teacher_load
         if self.teacher_load is not None:
             action[:] = self.turn_rollout.drive(self, self.fast_rb, self.core, self.teacher_load)
 
@@ -2296,8 +2504,10 @@ class GCPEnv:
         fields = self._state_fields
         if self.preset == "all_5_families":
             fields += self._binding_fields
+            fields += ("release_potential", "first_grasp_credited", "teacher_grip_seated")
             fields += ("teacher_contact_acquired", "teacher_release_width")
-            fields += ("teacher_load", "teacher_load_step")
+            fields += ("teacher_load", "teacher_load_step", "teacher_last_side_load")
+            fields += ("teacher_axial_needed", "teacher_rotary_mpc")
             if self.free and self.surface_push and hasattr(self, "push_tcp_height"):
                 fields += ("push_tcp_height", "push_contact_offset", "shallow_push_entry")
             if self.kind == "place":
@@ -2323,6 +2533,8 @@ class GCPEnv:
         self.teacher_place_release = None
         self.turn_rollout = None
         self.teacher_load, self.teacher_load_step = None, -100
+        self.teacher_last_side_load = None
+        self.teacher_axial_needed, self.teacher_rotary_mpc = None, None
         self.place_path = None
         self.place_jitter_status = "off"
         self.place_grasp_transform = None
@@ -2331,6 +2543,15 @@ class GCPEnv:
         self.push_contact_offset = np.zeros(3)
         for k,v in copy.deepcopy(snap["state"]).items():
             setattr(self,k,v)
+        if self.preset == "all_5_families":
+            if "teacher_last_side_load" not in snap["state"] and self.teacher_load and self.teacher_load[0]:
+                self.teacher_last_side_load = self.teacher_load
+            if "first_grasp_credited" not in snap["state"]:
+                # Historical banks contain mid-episode states, without complete
+                # grasp history. Do not pay them a credit the prefix may have earned.
+                self.first_grasp_credited = self.steps > 0
+            if "teacher_grip_seated" not in snap["state"]:
+                self.teacher_grip_seated = self.facts["firm"]
         self.ss.robot.ctrl.kp[:], self.ss.robot.ctrl.kd[:] = snap["gains"]
         self.fast_rb.sync_from_robosuite()
         if self.preset == "all_5_families":
@@ -2369,19 +2590,26 @@ class GCPEnv:
             previous = getattr(self.contract, field)
             if self.preset == "all_5_families":
                 _joint_target(self.part, self.initial_joint, delta)
-                if (self.contract.family == "push_pull" and self.part.handle_point_b is None
-                        and delta * (self.part.open-self.part.closed) > 0):
-                    raise ValueError("Outward travel requires a handle")
+                if self.contract.family == "push_pull" and delta * (self.part.open-self.part.closed) > 0.:
+                    handled = self.part.handle_point_b is not None if angle else _drawer_can_pull(self.part)
+                    if not handled:
+                        raise ValueError("Outward travel requires an accessible handle")
                 if np.sign(delta) != np.sign(previous):
                     self._reverse_joint_goal(delta)
                 if delta != previous:
                     self.good_steps = 0
                     self.teacher_release_pending = False
                     self.teacher_load, self.teacher_load_step = None, -100
+                    self.teacher_axial_needed, self.teacher_rotary_mpc = None, None
+                    if np.sign(delta) != np.sign(previous):
+                        self.teacher_last_side_load = None
             setattr(self.contract, field, delta)
             self.progress_error = self._target_distance()
             self.center_potential = self._centered_state()[0] if self.reward_mode=="centered" else 0.
             self.obs["goal"] = self._header()
+        if self.preset == "all_5_families" and (
+                "release_potential" not in snap["state"] or target_deg is not None or target_trans_m is not None):
+            self.release_potential = self._release_potential(self._at_target())
         if slip_at_deg is not None:
             self.slip_at_deg = slip_at_deg
         return self.obs,self._info()

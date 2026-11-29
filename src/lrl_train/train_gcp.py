@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import ctypes
 import hashlib
 import importlib.metadata
@@ -33,13 +34,17 @@ if not __package__:  # also permit "python src/lrl_train/train_gcp.py --preset .
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "lrl_train"
 
-from atrace.gcp import ACTION_DIM as ACT_DIM, OBS_SHAPES
-from .gcp_devices import configure_egl_worker, configure_learner, parse_gpus
+from atrace.gcp import ACTION_DIM as ACT_DIM, FAMILIES, OBS_SHAPES
+from .gcp_devices import configure_egl_worker, configure_learner, current_egl_uuid, parse_gpus, physical_uuids
 
 ROOT = Path(__file__).resolve().parents[2]
 OBS_DIM = sum(int(np.prod(shape)) for shape in OBS_SHAPES.values())
 CRIT_DIM = 16
 ROW_DIM = OBS_DIM + CRIT_DIM
+IMITATION_MODES = ("pick", "place", "planar_push", "drawer_push", "drawer_pull",
+                   "door_push", "door_pull", "turn")
+IMITATION_PHASES = ("approach", "grasp_acquisition", "grasp_loaded", "face_approach",
+                    "face_loaded", "recovery", "release")
 
 
 def obs_views(flat):
@@ -71,6 +76,9 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
             os.dup2(log.fileno(), 2)
             configure_egl_worker(gpu)
             from .gcp_env import GCPEnv
+            from .gcp_teacher import TeacherQueryWorkspace
+            teacher_queries = TeacherQueryWorkspace()
+            alternate_queries = TeacherQueryWorkspace()
             env = GCPEnv(seed=seed, out_dir=directory, gpu=gpu, preset=preset,
                          staged_reset_prob=0.5, horizon=horizon, **env_options)
             row = np.frombuffer(shared, np.float32).reshape(n, ROW_DIM)[i]
@@ -81,15 +89,35 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
                              ("priming_steps", "priming_dual_renders", "priming_seconds",
                               "priming_attempts", "priming_successes"))
 
-            conn.send(("ready", info["render_count"], priming(info)))
+            conn.send(("ready", info["render_count"], priming(info), current_egl_uuid()))
             while True:
                 command, action = conn.recv()
                 if command == "close":
                     break
-                expert = None if command == "ppo" else np.asarray(env.expert_action(), np.float32)
-                alternative = env.counterfactual_expert() if use_counterfactual and expert is not None else None
+                expert = metadata = alternative = None
+                if command != "ppo":
+                    teacher = env
+                    if preset == "all_5_families":
+                        if command != "teacher":
+                            teacher = env.teacher_query_view(teacher_queries)
+                            teacher_queries.prime_label(teacher)
+                        if use_counterfactual:
+                            alternative = teacher.counterfactual_expert(with_metadata=True, workspace=alternate_queries)
+                    expert = np.asarray(teacher.expert_action(), np.float32)
+                    if preset == "all_5_families":
+                        metadata = teacher.imitation_metadata(expert)
+                    elif use_counterfactual:
+                        alternative = env.counterfactual_expert()
+                # Capture the acting contract before a terminal step can reset the worker.
+                contract = env.contract
+                family = 2 * FAMILIES.index(contract.family) + int(contract.target_rot_rad != 0.)
+                region = int(contract.goal_region_ref is not None) + 2 * int(contract.carried_at_entry)
                 before_time = float(env.d.time)
+                record_choice = command != "ppo" and preset == "all_5_families" and env.kind == "turn"
+                was_locked = record_choice and teacher_queries.locked(env)
                 obs, reward, done, info = env.step(expert if command == "teacher" else action)
+                if record_choice:
+                    teacher_queries.remember(env, teacher, was_locked)
                 advanced = float(env.d.time) >= before_time + .0499
                 n_render = info["render_count"]
                 step_kind = info["kind"]
@@ -104,9 +132,16 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
                     before_reset = time.monotonic()
                     obs, info = env.reset()
                     reset_seconds, new_layout = time.monotonic() - before_reset, env.key != previous_layout
+                    if new_layout:
+                        teacher_queries = TeacherQueryWorkspace()
+                        alternate_queries = TeacherQueryWorkspace()
+                    else:
+                        teacher_queries.choice = None
+                        teacher_queries.axial = None
                 _write_obs(row, obs, info)
                 conn.send(("step", float(reward), bool(done), pen, episode, expert, n_render,
-                           info["render_count"], advanced, step_kind, priming(info), alternative, reset_seconds, new_layout))
+                           info["render_count"], advanced, step_kind, priming(info), alternative, reset_seconds,
+                           new_layout, family, region, metadata))
     except (BrokenPipeError, EOFError):
         pass
     except BaseException:
@@ -158,6 +193,8 @@ class Pool:
             seeds = [int(np.random.SeedSequence([args.seed, i]).generate_state(1)[0])
                      for i in range(self.n)]
         self.worker_seeds = seeds
+        self.egl_uuids = {}
+        allowed_uuids = physical_uuids(physical_gpus)
         try:
             for i, gpu in enumerate(self.rank_gpu):
                 recv, send = ctx.Pipe()
@@ -172,9 +209,12 @@ class Pool:
             self.by_conn = {c: i for i, c in enumerate(self.conns)}
             remaining = set(range(self.n))
             while remaining:
-                for i, (tag, initial_renders, priming) in self.receive(remaining):
+                for i, (tag, initial_renders, priming, uuid) in self.receive(remaining):
                     if tag != "ready" or initial_renders < 1:
                         raise RuntimeError(f"worker {i} did not render its first dual-camera observation")
+                    if uuid != allowed_uuids[self.rank_gpu[i]]:
+                        raise RuntimeError(f"Unexpected EGL hardware UUID {uuid} for rank {i}")
+                    self.egl_uuids[self.procs[i].pid] = uuid
                     self.render_count[i] = initial_renders
                     self.priming[i] = priming
                     remaining.remove(i)
@@ -236,21 +276,38 @@ class Agent(nn.Module):
     def act(self, rows):
         dist = self.distribution(self.logits(rows))
         raw = dist.sample()
-        output = torch.cat((raw, raw.tanh(), dist.log_prob(raw).sum(-1, keepdim=True),
+        output = torch.cat((raw, raw.tanh(), dist.loc, dist.log_prob(raw).sum(-1, keepdim=True),
                             self.value(rows)[:, None]), -1)
         return output.cpu().numpy()
 
 
-def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0):
+def rollout_advantages(rewards, done, values, bootstrap, trajectories):
+    """Each worker bootstraps its own unfinished tail, stopping GAE at each reset."""
+    adv = np.empty(len(rewards), np.float32)
+    for i, trajectory in enumerate(trajectories):
+        next_value, gae = bootstrap[i], 0.0
+        for k in reversed(trajectory):
+            active = float(not done[k])
+            td = rewards[k] + .99 * active * next_value - values[k]
+            gae = td + .99 * .95 * active * gae
+            adv[k], next_value = gae, values[k]
+    return adv
+
+
+def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0, *, retain_value_inputs=False):
     rows = np.empty((count, ROW_DIM), np.float32)
     actions, labels = (np.empty((count, ACT_DIM), np.float32) for _ in range(2))
+    old_mean = np.empty_like(actions)
+    families, regions = (np.empty(count, np.int64) for _ in range(2))
+    modes, phases = (np.full(count, -1, np.int64) for _ in range(2))
     logp, values, rewards = (np.zeros(count, np.float32) for _ in range(3))
     done = np.zeros(count, bool)
     alternatives = {}
     if pool.use_counterfactual and mode != "ppo":
         alternatives = {"alternate_goal": np.zeros((count,16),np.float32),
                         "alternate_label": np.zeros((count,ACT_DIM),np.float32),
-                        "has_alternate": np.zeros(count,bool)}
+                        "has_alternate": np.zeros(count,bool),
+                        "alternate_mode": np.full(count,-1,np.int64), "alternate_phase": np.full(count,-1,np.int64)}
     episodes, trajectories = [], [[] for _ in range(pool.n)]
     ready, pending = deque(range(pool.n)), {}
     issued = 0
@@ -273,6 +330,7 @@ def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0)
                     command, a = ("teacher" if use_teacher[j] else "label"), deterministic[j]
                 elif mode != "teacher":
                     actions[k], a = out[j, :ACT_DIM], out[j, ACT_DIM:2*ACT_DIM]
+                    old_mean[k] = out[j, 2*ACT_DIM:3*ACT_DIM]
                     logp[k], values[k] = out[j, -2:]
                 trajectories[i].append(k)
                 pending[i] = k
@@ -284,7 +342,7 @@ def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0)
         while got < target:
             for i, result in pool.receive(pending):
                 (_, reward, terminal, pen, ep, expert, step_render, final_render, advanced, kind, priming,
-                 alternative, reset_seconds, new_layout) = result
+                 alternative, reset_seconds, new_layout, family, region, metadata) = result
                 if step_render != pool.render_count[i] + 1:
                     raise RuntimeError(f"Worker {i} did not render exactly once per GCP step")
                 pool.step_renders += 1
@@ -296,6 +354,10 @@ def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0)
                 pool.layout_rebuilds += int(new_layout)
                 pool.reset_worker_seconds += reset_seconds
                 k = pending.pop(i)
+                families[k], regions[k] = family, region
+                if metadata is not None:
+                    modes[k] = IMITATION_MODES.index(metadata[0])
+                    phases[k] = IMITATION_PHASES.index(metadata[1])
                 if pool.measure_visual_occupancy and advanced and pool.physics_steps[i] % 64 == 1:
                     obs = obs_views(rows[k])
                     scene, payload = obs["scene_pts"], obs["payload_pts"]
@@ -311,10 +373,14 @@ def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0)
                 if expert is not None:
                     labels[k] = expert
                 if alternative is not None:
-                    other_goal, other_action = alternative
+                    other_goal, other_action = alternative[:2]
                     if np.max(np.abs(expert - other_action)) > .12:
                         alternatives["alternate_goal"][k] = other_goal
                         alternatives["alternate_label"][k] = other_action
+                        if metadata is not None:
+                            other_mode, other_phase = alternative[2]
+                            alternatives["alternate_mode"][k] = IMITATION_MODES.index(other_mode)
+                            alternatives["alternate_phase"][k] = IMITATION_PHASES.index(other_phase)
                         alternatives["has_alternate"][k] = True
                         pool.paired_goals += 1
                         pool.paired_kinds[kind] += 1
@@ -323,24 +389,31 @@ def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0)
                 ready.append(i)
                 got += 1
     if mode in ("teacher", "mixed"):
-        return {"rows": rows, "labels": labels, **alternatives}, episodes
+        return {"rows": rows, "labels": labels, "region": regions, "mode": modes, "phase": phases,
+                **alternatives}, episodes
     with torch.no_grad():
         bootstrap = model.value(torch.as_tensor(pool.rows, device=device)).cpu().numpy()
-    adv = np.empty(count, np.float32)
-    for i, trajectory in enumerate(trajectories):
-        next_value, gae = bootstrap[i], 0.0
-        for k in reversed(trajectory):
-            active = float(not done[k])
-            td = rewards[k] + .99 * active * next_value - values[k]
-            gae = td + .99 * .95 * active * gae
-            adv[k], next_value = gae, values[k]
-    batch = {"rows": rows, "actions": actions, "logp": logp, "adv": adv, "returns": adv + values}
+    adv = rollout_advantages(rewards, done, values, bootstrap, trajectories)
+    old_std = model.log_std.detach().clamp(-3.5, .25).exp().cpu().numpy()
+    batch = {"rows": rows, "actions": actions, "old_mean": old_mean, "old_std": old_std, "logp": logp, "adv": adv,
+             "returns": adv + values, "family": families, "region": regions, "mode": modes, "phase": phases}
     if mode == "label":
         batch["labels"] = labels
+    if retain_value_inputs:
+        batch["value_inputs"] = (rewards, done, trajectories, pool.rows.copy())
     return {**batch, **alternatives}, episodes
 
 
-def imitation_loss(logits, labels, rows, balanced):
+def mode_phase_weights(mode, phase, dtype):
+    """Each occupied mode gets equal mass, shared equally by its occupied phases."""
+    n_phase = len(IMITATION_PHASES)
+    group = mode * n_phase + phase
+    counts = torch.bincount(group, minlength=len(IMITATION_MODES)*n_phase).reshape(-1, n_phase)
+    mass = counts.flatten()[group] * counts.ne(0).sum(-1)[mode]
+    return mass.to(dtype).reciprocal()
+
+
+def imitation_loss(logits, labels, rows, balanced, region=None, mode=None, phase=None):
     if not balanced:
         return nn.functional.mse_loss(logits.tanh(), labels)
     pred = logits.tanh()
@@ -349,32 +422,108 @@ def imitation_loss(logits, labels, rows, balanced):
         2. * logits[:, 7], (labels[:, 7] + 1.) / 2., reduction="none")
     compliance = (pred[:, 6] - labels[:, 6]).square()
     error = .65 * movement + .3 * width + .05 * compliance
-    # Only the training loss sees the critic's physical phase and target kind.
-    c = rows[:, OBS_DIM:]
-    close, near = labels[:, 7] < 0., c[:, 10] < .025
-    phase = torch.where(c[:, 7] > .5, 2, torch.where(near & close, 1, 0))
-    phase = torch.where((c[:, 13] > .5) & (c[:, 7] < .5), 3, phase)
-    phase = torch.where((~close) & (c[:, 12] < .012), 4, phase)
-    group = (c[:, 3].abs() > 1e-5).long() * 5 + phase
-    counts = torch.bincount(group, minlength=10).to(error.dtype)
-    weights = counts[group].rsqrt()
+    if region is None:  # Legacy smoke training balance.
+        c = rows[:, OBS_DIM:]
+        close, near = labels[:, 7] < 0., c[:, 10] < .025
+        phase = torch.where(c[:, 7] > .5, 2, torch.where(near & close, 1, 0))
+        phase = torch.where((c[:, 13] > .5) & (c[:, 7] < .5), 3, phase)
+        phase = torch.where((~close) & (c[:, 12] < .012), 4, phase)
+        group = (c[:, 3].abs() > 1e-5).long() * 5 + phase
+        counts = torch.bincount(group, minlength=10).to(error.dtype)
+        weights = counts[group].rsqrt()
+    else:
+        weights = mode_phase_weights(mode, phase, error.dtype)
     return (error * weights).sum() / weights.sum()
 
 
-def update(model, optimizer, batch, device, args, coefficient, bc_only=False):
+def normalize_advantage(adv, family=None):
+    def standardize(values):
+        return (values - values.mean()) / (values.std(unbiased=False) + 1e-6)
+
+    result = standardize(adv)
+    if family is not None:
+        for key in family.unique():
+            members = family == key
+            values = adv[members]
+            if len(values) >= 16:
+                result[members] = standardize(values)
+    return result
+
+
+def inherit_policy_second_moments(policy, optimizer, supervised_optimizer):
+    """Carry the supervised Adam gradient scales across the objective change once."""
+    if any(optimizer.state.get(p) for p in policy.parameters()):
+        return 0
+    count = 0
+    for p in policy.parameters():
+        state = supervised_optimizer.state.get(p)
+        if state:
+            optimizer.state[p] = {"step": state["step"].clone(),
+                                  "exp_avg": torch.zeros_like(state["exp_avg"]),
+                                  "exp_avg_sq": state["exp_avg_sq"].clone()}
+            count += 1
+    return count
+
+
+@torch.no_grad()
+def check_finite_parameters(module):
+    named = list(module.named_parameters())
+    finite = torch.stack([p.isfinite().all() for _, p in named])
+    if not bool(finite.all()):
+        failed = [name for (name, _), ok in zip(named, finite.tolist()) if not ok]
+        raise FloatingPointError(f"Non-finite learner parameters: {', '.join(failed)}")
+
+
+def prepare_first_ppo(model, optimizer, supervised_optimizer, batch, device, minibatch):
+    """Fit the asymmetric critic while the rollout's behavior policy stays fixed."""
+    inherited = inherit_policy_second_moments(model.policy, optimizer, supervised_optimizer)
+    rewards, done, trajectories, bootstrap_rows = batch.pop("value_inputs")
+    rows = torch.as_tensor(batch["rows"], device=device)
+    targets = torch.as_tensor(batch["returns"], device=device)
+    with torch.no_grad():
+        loss_before = float(nn.functional.smooth_l1_loss(model.value(rows), targets))
+    critic_steps = 0
+    for _ in range(3):
+        for idx in torch.randperm(len(rows), device=device).split(minibatch):
+            optimizer.zero_grad(set_to_none=True)
+            loss = nn.functional.smooth_l1_loss(model.value(rows[idx]), targets[idx])
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.critic.parameters(), .7, error_if_nonfinite=True)
+            optimizer.step()
+            critic_steps += 1
+    check_finite_parameters(model.critic)
+    with torch.no_grad():
+        fitted = model.value(rows)
+        loss_after = float(nn.functional.smooth_l1_loss(fitted, targets))
+        values = fitted.cpu().numpy()
+        bootstrap = model.value(torch.as_tensor(bootstrap_rows, device=device)).cpu().numpy()
+    adv = rollout_advantages(rewards, done, values, bootstrap, trajectories)
+    advantage_change = float(np.mean(np.abs(adv - batch["adv"])))
+    batch["adv"], batch["returns"] = adv, adv + values
+    return {"inherited_policy_tensors": inherited, "critic_only_steps": critic_steps,
+            "critic_loss_before": loss_before, "critic_loss_after": loss_after,
+            "mean_abs_advantage_change": advantage_change}
+
+
+def update(model, optimizer, batch, device, args, coefficient, bc_only=False, *, noise_step_scale=1.):
     batch = {key: torch.as_tensor(value, device=device) for key, value in batch.items()}
     n = len(batch["rows"])
+    all5 = args.preset == "all_5_families"
+    guard_step = all5 and not bc_only and args.target_kl > 0
     if not bc_only:
-        adv = batch["adv"]
-        batch["adv"] = (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-6)
+        batch["adv"] = normalize_advantage(batch["adv"], batch["family"] if all5 else None)
     losses, divergences = [], []
+    accepted_kl = []
+    rejected_kl = rejected_kl_by_action = None
     early_stop = False
     for _ in range(args.bc_epochs if bc_only else args.epochs):
         for idx in torch.randperm(n, device=device).split(args.minibatch):
             rows = batch["rows"][idx]
+            region = batch["region"][idx] if all5 else None
+            metadata = (region, batch["mode"][idx], batch["phase"][idx]) if all5 else ()
             logits = model.logits(rows)
             if bc_only:
-                loss = imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation)
+                loss = imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation, *metadata)
             else:
                 dist = model.distribution(logits)
                 lp = dist.log_prob(batch["actions"][idx]).sum(-1)
@@ -391,7 +540,7 @@ def update(model, optimizer, batch, device, args, coefficient, bc_only=False):
                 value = nn.functional.smooth_l1_loss(model.value(rows), batch["returns"][idx])
                 loss = policy + .5 * value - .001 * dist.entropy().sum(-1).mean()
                 if coefficient > 0:
-                    loss = loss + coefficient * imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation)
+                    loss = loss + coefficient * imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation, *metadata)
             if "has_alternate" in batch:
                 paired = torch.nonzero(batch["has_alternate"][idx]).flatten()
                 if paired.numel():
@@ -401,21 +550,71 @@ def update(model, optimizer, batch, device, args, coefficient, bc_only=False):
                     other_label = batch["alternate_label"][idx[paired]]
                     predicted_change = other.tanh() - logits[paired].tanh()
                     target_change = other_label - batch["labels"][idx[paired]]
-                    paired_loss = imitation_loss(other, other_label, different_rows, args.balanced_imitation)
-                    paired_loss += .5 * nn.functional.mse_loss(predicted_change, target_change)
-                    loss = loss + args.counterfactual_coef * (1. if bc_only else coefficient) * paired_loss
+                    paired_metadata = ()
+                    if all5:
+                        paired_metadata = (region[paired], batch["alternate_mode"][idx[paired]],
+                                           batch["alternate_phase"][idx[paired]])
+                    paired_loss = imitation_loss(other, other_label, different_rows, args.balanced_imitation, *paired_metadata)
+                    if all5 and args.balanced_imitation:
+                        errors = (predicted_change - target_change).square().mean(-1)
+                        weights = mode_phase_weights(*paired_metadata[1:], errors.dtype)
+                        paired_loss += .5 * (errors * weights).sum() / weights.sum()
+                    else:
+                        paired_loss += .5 * nn.functional.mse_loss(predicted_change, target_change)
+                    loss = loss + args.counterfactual_coef * (1. if all5 or bc_only else coefficient) * paired_loss
             model.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), .7, error_if_nonfinite=True)
+            if guard_step:
+                # The pre-step sample KL cannot see overshoot on the first or
+                # final minibatch. A rejected Adam update includes its moments.
+                parameters_before = [p.detach().clone() for p in model.parameters()]
+                optimizer_before = copy.deepcopy(optimizer.state_dict())
+            if noise_step_scale < 1.:
+                noise_before = model.log_std.detach().clone()
             optimizer.step()
+            if noise_step_scale < 1.:
+                with torch.no_grad():
+                    # Scaling the gradient alone would cancel inside Adam's normalization.
+                    model.log_std.copy_(torch.lerp(noise_before, model.log_std, noise_step_scale))
+            if guard_step:
+                with torch.no_grad():
+                    old = torch.distributions.Normal(batch["old_mean"][idx], batch["old_std"])
+                    new = model.distribution(model.logits(rows))
+                    kl_terms = torch.distributions.kl_divergence(old, new)
+                    kl = float(kl_terms.sum(-1).mean())
+                    if not np.isfinite(kl):
+                        check_finite_parameters(model)
+                        raise FloatingPointError("Non-finite PPO post-step analytic KL")
+                    if kl > args.target_kl:
+                        for parameter, before in zip(model.parameters(), parameters_before):
+                            parameter.copy_(before)
+                        optimizer.load_state_dict(optimizer_before)
+                        rejected_kl = kl
+                        rejected_kl_by_action = kl_terms.mean(0).cpu().tolist()
+                        early_stop = True
+                        break
+                    accepted_kl.append(kl)
             losses.append(loss.detach())
         if early_stop:
             break
+    mean_loss = float(torch.stack(losses).mean()) if losses else 0.
+    mean_sample_kl = float(torch.stack(divergences).mean()) if divergences else None
+    if all5:
+        check_finite_parameters(model)
+        if not np.isfinite(mean_loss):
+            raise FloatingPointError("Non-finite learner loss")
+        if mean_sample_kl is not None and not np.isfinite(mean_sample_kl):
+            raise FloatingPointError("Non-finite PPO sampled KL")
     model.update_stats = {"gradient_steps": len(losses),
-                          "mean_sample_kl": float(torch.stack(divergences).mean()) if divergences else None,
+                          "mean_sample_kl": mean_sample_kl,
                           "stopped_on_kl": early_stop,
+                          "max_accepted_minibatch_kl": max(accepted_kl, default=None),
+                          "rejected_minibatch_kl": rejected_kl,
                           "action_std": model.log_std.detach().clamp(-3.5, .25).exp().cpu().tolist()}
-    return float(torch.stack(losses).mean())
+    if guard_step:
+        model.update_stats["rejected_minibatch_kl_by_action"] = rejected_kl_by_action
+    return mean_loss
 
 
 def gpu_used_mib(gpus):
@@ -465,7 +664,7 @@ def read_resume(path, args):
     state = torch.load(path, map_location="cpu", weights_only=True)
     required = {"policy", "critic", "log_std", "optimizer", "supervised_optimizer", "steps", "updates",
                 "bc_steps", "dagger_steps", "teacher_refresh_steps", "last_refresh", "learner_rng",
-                "torch_rng", "cuda_rng", "rollout_generation"}
+                "torch_rng", "cuda_rng", "rollout_generation", "warmup_closed"}
     if (state.get("format") != "gcp_ppo_v1" or state.get("preset") != args.preset
             or not required.issubset(state)):
         raise ValueError("Resume requires a full learner checkpoint from the same preset")
@@ -557,7 +756,7 @@ def arguments(argv=None):
     ap.add_argument("--initial-std", type=float, default=np.exp(-1.), help="Gaussian action noise in unsquashed units")
     ap.add_argument("--gripper-std", type=float, help="optional separate initial aperture noise")
     ap.add_argument("--teacher-refresh-every", type=int, default=0,
-                    help="run one additional mixed corrective demonstration batch every N PPO updates")
+                    help="legacy smoke preset only: mixed corrective demonstration every N PPO updates")
     ap.add_argument("--smoke-mix", type=float, nargs=3, metavar=("P_DOOR","P_75","P_SLIP75"),
                     help="training-only reset probabilities for the smoke preset")
     ap.add_argument("--reward-mode", choices=("baseline","centered"), default="baseline")
@@ -579,11 +778,13 @@ def arguments(argv=None):
                         reward_mode="centered", smoke_mix=(.70,.65,.50), counterfactual_coef=.20, archive_minutes=10)
     elif selected == "all_5_families" and not choice.benchmark:
         ap.set_defaults(workers=72, bc_steps=73728, dagger_steps=110592, bc_epochs=4,
-                        lr=1.2e-4, ppo_lr=1.5e-5, target_kl=.04, initial_std=.16, gripper_std=.095,
+                        lr=1.2e-4, ppo_lr=1.5e-5, target_kl=.04, initial_std=.16, gripper_std=.24,
                         balanced_imitation=True, imitation_coef=.80, imitation_floor=.25,
-                        teacher_refresh_every=12, reward_mode="centered", counterfactual_coef=.25,
+                        teacher_refresh_every=0, reward_mode="centered", counterfactual_coef=.25,
                         archive_minutes=25, minutes=36*60)
     args = ap.parse_args(argv)
+    if args.preset == "all_5_families" and args.teacher_refresh_every:
+        ap.error("all_5_families uses joint on-policy imitation after warmup; --teacher-refresh-every must be 0")
     try:
         parse_gpus(args.gpus)
     except ValueError as err:
@@ -623,6 +824,10 @@ def main(argv=None):
     start = _MODULE_START if __name__ == "__main__" else time.monotonic()
     args = arguments(argv)
     gpus = list(parse_gpus(args.gpus))
+    if "GCP_DEVICE_SCOPE_UUIDS" not in os.environ:
+        from .gcp_device_scope import apply_scope
+        required = sorted(set(gpus) | ({0} if args.device != "cpu" else set()))
+        apply_scope(required)
     learner_uuid = configure_learner(args.device)
     resume = read_resume(args.resume, args) if args.resume else None
     args.rollout_generation = 1 + resume["rollout_generation"] if resume else 0
@@ -633,7 +838,8 @@ def main(argv=None):
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     config["argv"] = list(sys.argv[1:] if argv is None else argv)
     sources = ["contact_contracts.py", "atrace/gcp_joint.py", "atrace/gcp_release.py",
-               "lrl_train/gcp_teacher.py", "lrl_train/gcp_devices.py", "lrl_train/gcp_evaluation.py",
+               "lrl_train/gcp_teacher.py", "lrl_train/gcp_turn_mpc.py", "lrl_train/gcp_devices.py", "lrl_train/gcp_device_scope.py",
+               "lrl_train/gcp_evaluation.py",
                "lrl_train/validate_gcp.py", "lrl_train/eval_gcp_smoke.py", "lrl_train/gcp_pilot_report.py",
                "atrace/gcp.py", "atrace/gcp_labels.py", "atrace/gcp_tracking.py", "atrace/gcp_entry.py",
                "atrace/geometry.py", "atrace/sim_iface.py",
@@ -643,6 +849,7 @@ def main(argv=None):
                "lrl_train/student_obs.py"]
     config["source_sha256"] = {}
     config["learner_gpu_uuid"] = learner_uuid
+    config["device_scope_uuids"] = json.loads(os.environ.get("GCP_DEVICE_SCOPE_UUIDS", "{}"))
     for name in sources:
         raw = (ROOT / "src" / name).read_bytes()
         config["source_sha256"][name] = hashlib.sha256(raw).hexdigest()
@@ -674,10 +881,17 @@ def main(argv=None):
         config["source_sha256"][name] = hashlib.sha256(binary).hexdigest()
         config["worker_seeds"] = pool.worker_seeds
         config["worker_physical_gpus"] = pool.rank_gpu
+        config["worker_egl_uuid_by_pid"] = pool.egl_uuids
         write_json(run / "config.json", config)
         boot_priming = pool.priming.sum(0).copy()
         device = torch.device(args.device)
         model = Agent().to(device)
+        if device.type == "cuda":
+            actual = str(torch.cuda.get_device_properties(device).uuid).removeprefix("GPU-").lower()
+            if torch.cuda.device_count() != 1 or actual != learner_uuid.removeprefix("GPU-").lower():
+                raise RuntimeError(f"Unexpected CUDA device visibility or learner UUID {actual}")
+            config["measured_learner_uuid"] = "GPU-" + actual
+            write_json(run / "config.json", config)
         model.training_manifest = {"initial_checkpoint_sha256": config["initial_checkpoint_sha256"],
                                    "source_sha256": config["source_sha256"]}
         with torch.no_grad():
@@ -686,7 +900,7 @@ def main(argv=None):
                 model.log_std[-1] = np.log(args.gripper_std)
         if args.init:
             model.policy.load_state_dict(load_policy(args.init, device).state_dict())
-        # Keep teacher momentum out of the policy-gradient update (and vice versa).
+        # Separate optimizers allow the two objectives to maintain independent momentum.
         actor_lr = args.ppo_lr or args.lr
         optimizer = torch.optim.Adam([
             {"params": [*model.policy.parameters(), model.log_std], "lr": actor_lr},
@@ -708,6 +922,8 @@ def main(argv=None):
         next_archive = t0 + 60 * args.archive_minutes
         records, recent = [], deque(maxlen=500)
         phase_seconds = Counter()
+        warmup_closed = bool(resume and resume["warmup_closed"])
+        recent_supervised = deque(maxlen=3)
         with (run / "updates.jsonl").open("x", buffering=1) as stream:
             while ((args.steps is None or samples < args.steps)
                    and (time.monotonic() - t0 < 60 * args.minutes or not records)):
@@ -721,12 +937,13 @@ def main(argv=None):
                 # Reserve the remaining wall budget at rollout granularity. Count
                 # actual PPO cycles, excluding BC, DAgger and teacher refreshes.
                 supervised_time = sum(phase_seconds.values()) - phase_seconds["ppo"]
-                recent_cycle = max((record["cycle_seconds_including_checkpoint_io"]
-                                    for record in records[-3:]), default=0.)
+                recent_cycle = max(recent_supervised, default=0.)
                 supervised_allowed = (not args.min_ppo_minutes or
                     supervised_time + max(30., recent_cycle) < 60 * (args.minutes - args.min_ppo_minutes))
-                is_bc = supervised_allowed and bc_samples < args.bc_steps
-                is_dagger = supervised_allowed and not is_bc and dagger_samples < args.dagger_steps
+                warmup_closed |= (not supervised_allowed or
+                                  (bc_samples >= args.bc_steps and dagger_samples >= args.dagger_steps))
+                is_bc = not warmup_closed and bc_samples < args.bc_steps
+                is_dagger = not warmup_closed and not is_bc and dagger_samples < args.dagger_steps
                 refresh = bool(args.teacher_refresh_every and updates and updates % args.teacher_refresh_every == 0
                                and last_refresh != updates and supervised_allowed and not (is_bc or is_dagger))
                 supervised = is_bc or is_dagger or refresh
@@ -744,12 +961,25 @@ def main(argv=None):
                     phase, mode, teacher_probability = "teacher_refresh", "mixed", .5
                 else:
                     n = min(args.rollout, args.steps - samples) if args.steps else args.rollout
-                    phase, mode = "ppo", ("label" if coef > 0 else "ppo")
-                batch, episodes = collect(pool, model, n, device, mode, rng, teacher_probability)
+                    labels_needed = coef > 0 or (args.preset == "all_5_families" and args.counterfactual_coef > 0)
+                    phase, mode = "ppo", ("label" if labels_needed else "ppo")
+                after_supervision = (not supervised and args.preset == "all_5_families"
+                                     and bc_samples + dagger_samples > 0)
+                first_ppo = after_supervision and updates == 0
+                batch, episodes = collect(pool, model, n, device, mode, rng, teacher_probability,
+                                          retain_value_inputs=first_ppo)
                 collected = time.monotonic()
                 learner = supervised_optimizer if supervised else optimizer
                 used_lr = learner.param_groups[0]["lr"]
-                mean_loss = update(model, learner, batch, device, args, coef, supervised)
+                if first_ppo:
+                    transition = prepare_first_ppo(model, optimizer, supervised_optimizer, batch, device, args.minibatch)
+                noise_step_scale = min((updates + 1) / 3., 1.) if after_supervision else 1.
+                mean_loss = update(model, learner, batch, device, args, coef, supervised,
+                                   noise_step_scale=noise_step_scale)
+                if first_ppo:
+                    model.update_stats["warmup_transition"] = transition
+                if after_supervision:
+                    model.update_stats["log_std_step_scale"] = noise_step_scale
                 model.update_stats["learning_rate"] = used_lr
                 if args.target_kl and not supervised:
                     # A very narrow exploration distribution may exceed KL in one
@@ -770,7 +1000,7 @@ def main(argv=None):
                 updates += int(not supervised)
                 counters = dict(steps=samples, updates=updates, bc_steps=bc_samples, dagger_steps=dagger_samples,
                                 last_refresh=last_refresh, teacher_refresh_steps=refresh_samples,
-                                rollout_generation=args.rollout_generation)
+                                rollout_generation=args.rollout_generation, warmup_closed=warmup_closed)
                 save(run / "policy.pt", model, optimizer, supervised_optimizer, args, rng, counters)
                 if args.archive_minutes and finished >= next_archive and (args.preset == "all_5_families" or not supervised):
                     serial = samples + bc_samples + dagger_samples + refresh_samples if args.preset == "all_5_families" else samples
@@ -806,16 +1036,29 @@ def main(argv=None):
                               for kind in sorted({str(e["kind"]) for e in recent})
                               for group in ([e for e in recent if str(e["kind"]) == kind],)},
                           "episode_kinds": dict(Counter(str(e["kind"]) for e in episodes))}
-                for name, predicate in (("door40",lambda e:e["kind"]=="door" and e["goal_deg"]<60),
+                if args.preset == "all_5_families":
+                    # These terminal rows are disjoint between updates, including entry failures.
+                    by_kind = {kind: {"fresh_n": 0, "fresh_success": 0, "staged_n": 0, "staged_success": 0}
+                               for kind in ("door", "drawer", "turn", "pick", "place", "planar_push")}
+                    for episode in episodes:
+                        sample = by_kind[episode["kind"]]
+                        start_kind = "staged" if episode["staged"] else "fresh"
+                        sample[f"{start_kind}_n"] += 1
+                        sample[f"{start_kind}_success"] += int(episode["success"])
+                    record["update_outcomes_by_kind"] = by_kind
+                smoke_windows = (("door40",lambda e:e["kind"]=="door" and e["goal_deg"]<60),
                                         ("door75",lambda e:e["kind"]=="door" and e["goal_deg"]>=60),
                                         ("slip75_triggered",lambda e:e["kind"]=="door" and e["goal_deg"]>=60
-                                         and bool(e["slip_injected"]))):
+                                         and bool(e["slip_injected"])))
+                for name, predicate in (smoke_windows if args.preset == "smoke_door_drawer" else ()):
                     group = [e for e in recent if predicate(e)]
                     record.setdefault("training_goal_windows", {})[name] = {
                         "n": len(group), "success": sum(bool(e["success"]) for e in group),
                         "regrasp": sum(bool(e["regrasped"]) for e in group)}
                 record["reward_counts"] = dict(sum((Counter(e["reward_counts"] or {}) for e in episodes), Counter()))
                 phase_seconds[phase] += time.monotonic() - begin
+                if supervised:
+                    recent_supervised.append(time.monotonic() - begin)
                 record["phase_wall_seconds"] = dict(phase_seconds)
                 stream.write(json.dumps(record, allow_nan=False) + "\n")
                 print(json.dumps(record), flush=True)

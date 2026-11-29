@@ -37,6 +37,73 @@ def test_tared_effort_projection_preserves_tcp_axes_at_a_singularity(dof):
     np.testing.assert_allclose(observed, expected, rtol=2e-6, atol=2e-6)
 
 
+def test_contract_balanced_joint_ppo_respects_rollout_kl():
+    import copy
+    from lrl_train.train_gcp import (ACT_DIM, Agent, ROW_DIM, arguments, imitation_loss,
+                                     normalize_advantage, obs_views, update)
+
+    args = arguments(["--preset", "all_5_families", "--device", "cpu", "--epochs", "1"])
+    assert args.teacher_refresh_every == 0
+    with pytest.raises(SystemExit):
+        arguments(["--preset", "all_5_families", "--teacher-refresh-every", "1"])
+
+    family = torch.tensor([0]*16 + [1]*18 + [2]*3)
+    n = len(family)
+    adv = torch.arange(n, dtype=torch.float32) + family * 1000
+    normalized = normalize_advantage(adv, family)
+    for key in (0, 1):
+        values = normalized[family == key]
+        assert abs(float(values.mean())) < 1e-6
+        assert float(values.std(unbiased=False)) == pytest.approx(1.)
+    torch.testing.assert_close(normalized[-3:], normalize_advantage(adv)[-3:])
+    assert normalize_advantage(torch.ones(16), family[:16]).eq(0.).all()
+
+    rows = torch.zeros(n, ROW_DIM)
+    goal = obs_views(rows)["goal"]
+    goal[:, 3:5] = 2.  # Absent axis.
+    goal[:, 10] = torch.where(family == 0, 1., -1.)
+    # Region and terminal intent do not change a mode's total mass.
+    region = torch.where(family == 0, 0, torch.where(family == 1, 3, 1))
+    phase = torch.zeros_like(family)
+    labels = torch.zeros(n, ACT_DIM)
+    labels[:, 7] = -goal[:, 10]
+    logits = torch.zeros_like(labels, requires_grad=True)
+    loss = imitation_loss(logits, labels, rows, True, region, family, phase)
+    loss.backward()
+    gripper = logits.grad[:, 7]
+    assert gripper[family == 0].sum().item() == pytest.approx(-gripper[family == 1].sum().item())
+    assert gripper[family == 1].sum().item() == pytest.approx(gripper[family == 2].sum().item())
+
+    model = Agent()
+    optimizer = torch.optim.Adam(model.parameters(), lr=2e-5)
+    with torch.no_grad():
+        initial = model.logits(rows)
+        actions = initial.clone()
+        old_lp = model.distribution(initial).log_prob(actions).sum(-1)
+        old_std = model.log_std.clamp(-3.5, .25).exp()
+    alternate = goal.clone()
+    alternate[:, 6] += .25
+    batch = dict(rows=rows, labels=labels, adv=adv, returns=normalized, actions=actions,
+                 logp=old_lp, old_mean=initial, old_std=old_std, family=family, region=region,
+                 mode=family, phase=phase, has_alternate=torch.ones(n, dtype=torch.bool),
+                 alternate_goal=alternate, alternate_label=-labels, alternate_mode=family, alternate_phase=phase)
+    assert np.isfinite(update(model, optimizer, batch, "cpu", args, .85))
+    assert model.update_stats["gradient_steps"] == 1
+    assert 0. < model.update_stats["max_accepted_minibatch_kl"] <= args.target_kl
+    before = copy.deepcopy(model.state_dict())
+    optimizer.param_groups[0]["lr"] = 1.
+    adam_before = copy.deepcopy(optimizer.state_dict())
+    # Force overshoot of the first and only proposed step, after Adam has
+    # nonempty moments. The rollout distribution is still the original one.
+    assert np.isfinite(update(model, optimizer, batch, "cpu", args, .85))
+    assert model.update_stats["gradient_steps"] == 0
+    assert model.update_stats["rejected_minibatch_kl"] > args.target_kl
+    assert all(torch.equal(before[k], v) for k, v in model.state_dict().items())
+    for key, state in optimizer.state_dict()["state"].items():
+        for name, value in state.items():
+            torch.testing.assert_close(value, adam_before["state"][key][name], rtol=0, atol=0)
+
+
 def test_coulomb_reversal_preserves_sign_in_deadband_and_transient_decays():
     from lrl_train.gcp_env import ReversalNoise
 
@@ -57,27 +124,232 @@ def test_coulomb_reversal_preserves_sign_in_deadband_and_transient_decays():
 def test_grip_observation_recovers_from_commanded_close_with_external_opening():
     sensor = GripStateObserver((-.012, .004), .008)
     site = np.zeros(3)
-    assert not sensor.update(0., .014, site, True)
-    assert sensor.update(0., .014, site, True)
+    section = np.array([[-.006, 0., 0.], [0., .002, 0.], [.006, 0., 0.]])
+    for _ in range(2):
+        assert not sensor.update(0., .014, site, True, observed_eef=section)
+    assert sensor.update(0., .014, site, True, observed_eef=section)
     assert not sensor.update(0., .035, site, True)
     for _ in range(4):
-        assert not sensor.update(0., .075, site, True)
+        assert not sensor.update(0., .075, site, True, observed_eef=section)
     assert not sensor.update(.08, .077, site, True)
-    for width in (.045, .014, .014):
-        assert not sensor.update(0., width, site, True)
-    assert sensor.update(0., .014, site, True)
+    for width in (.045, .014, .014, .014):
+        assert not sensor.update(0., width, site, True, observed_eef=section)
+    assert sensor.update(0., .014, site, True, observed_eef=section)
     assert not sensor.update(0., .014, [.03,0.,0.], True)
 
 
 def test_narrow_grasp_requires_stopped_pads_and_releases_on_open_command():
     sensor = GripStateObserver((-.012, .004), .008)
+    section = np.array([[-.001, 0., 0.], [0., .002, 0.], [.001, 0., 0.]])
     for gap in (.0049, .0044, .0040, .0035):
-        assert not sensor.update(0., gap, np.zeros(3), True)
-    assert not sensor.update(0., .00345, np.zeros(3), True)
-    assert sensor.update(0., .00344, np.zeros(3), True)
+        assert not sensor.update(0., gap, np.zeros(3), True, observed_eef=section)
+    assert not sensor.update(0., .00345, np.zeros(3), True, observed_eef=section)
+    assert not sensor.update(0., .00344, np.zeros(3), True, observed_eef=section)
+    assert sensor.update(0., .00344, np.zeros(3), True, observed_eef=section)
     assert sensor.retains_grip(0., .00342)
     assert not sensor.retains_grip(.02, .00342)
     assert not sensor.update(.02, .00342, np.zeros(3), False)
+
+
+def test_thin_oblique_edge_and_wide_single_pad_have_distinct_grasp_support():
+    def acquisition(gap, width_samples, reference=None):
+        sensor = GripStateObserver((-.012, .004), .008)
+        points = np.column_stack((width_samples, np.linspace(0., .006, 3), np.zeros(3)))
+        for _ in range(3):
+            held = sensor.update(0., gap, np.zeros(3), True, observed_eef=points, reference_eef=reference)
+        return held
+
+    assert acquisition(.005, [.0005, .001, .0015])
+    assert not acquisition(.024, [.002, .004, .009])
+    assert not acquisition(.024, [-.001, .001, .009])
+    assert acquisition(.024, [-.009, -.003, .008])
+    both = np.array([[-.011, 0., 0.], [0., .002, 0.], [.011, .004, 0.]])
+    assert acquisition(.024, [-.009, .001, .005], reference=both)
+    assert not acquisition(.024, [.002, .004, .009], reference=both)
+
+
+def test_thin_free_wall_can_present_a_biased_visible_face():
+    sensor = GripStateObserver((-.012, .004), .008)
+    x = np.array([-.0006, .0004, .0011, .0040, .0041, .0042, .0044])
+    points = np.column_stack((x, np.linspace(-.004, .004, len(x)), np.zeros_like(x)))
+    for tick in range(3):
+        assert sensor.update(0., .008, np.zeros(3), True, observed_eef=points) == (tick == 2)
+
+
+def test_recessed_handle_end_can_be_confirmed_from_an_oblique_depth_slice():
+    gap = .028
+    sensor = GripStateObserver((-.012, .004), .008)
+    # The handoff camera sees one end of the handle past its grasp site.
+    # At closure the pad obscures the back corner of the lever section.
+    reference = np.array([[-.014, 0., .010], [.013, .010, .010], [.013, .018, .010]])
+    section = np.array([[-.014, -.003, .010], [-.012, .002, .010],
+                        [.006, .003, .010], [.007, .005, .010]])
+    graze = section.copy()
+    graze[:, 0] = -np.abs(graze[:, 0])
+    for _ in range(4):
+        assert not sensor.update(0., gap, np.zeros(3), True, observed_eef=graze,
+                                 reference_eef=reference)
+    for tick in range(3):
+        assert sensor.update(0., gap, np.zeros(3), True, observed_eef=section,
+                             reference_eef=reference) == (tick == 2)
+    outside = GripStateObserver((-.012, .004), .008)
+    for _ in range(4):
+        assert not outside.update(0., gap, [0., 0., .010], True, observed_eef=section,
+                                  reference_eef=reference)
+
+
+@pytest.mark.parametrize("direction", [-1., 1.])
+def test_rotary_mpc_caches_physical_steps_and_withdraws_for_either_goal(direction, monkeypatch):
+    import copy
+    from types import SimpleNamespace
+    from lrl_train.gcp_turn_mpc import RotaryMPC
+
+    qpos = np.array([.2])
+    env = SimpleNamespace(
+        fast_rb=SimpleNamespace(eef_pose=lambda: (np.eye(3), np.zeros(3)), finger_opening=lambda: .026),
+        d=SimpleNamespace(qpos=qpos), tracker=SimpleNamespace(grip_manifold=None),
+        axis=np.array([0., 0., 1.]), initial_joint=.2, steps=4,
+        progress=lambda: (0., qpos[0]-.2),
+        contract=SimpleNamespace(target_rot_rad=direction, rot_tolerance=.08),
+        core=SimpleNamespace(p_des=np.zeros(3)), approach=np.array([0., 0., 1.]),
+        p_contact=lambda: np.zeros(3))
+    planner = SimpleNamespace(qadr=0)
+    state = RotaryMPC.acquire(env)
+    calls = []
+
+    def choose(self, observed, scratchpad, angle, grasp):
+        calls.append(observed.steps)
+        return self.rng.uniform(-1., 1., 8)
+
+    monkeypatch.setattr(RotaryMPC, "_choose", choose)
+    first = state.action(env, planner).copy()
+    for physical_tick in [4, 5, 6]:
+        env.steps = physical_tick
+        np.testing.assert_array_equal(state.action(env, planner), first)
+    assert calls == [4]
+    counterfactual = copy.deepcopy(state)
+    env.steps = 7
+    expected = counterfactual.action(env, planner).copy()
+    assert state.last_search == 4
+    np.testing.assert_array_equal(state.action(env, planner), expected)
+    assert calls == [4, 7, 7]
+    qpos[0] = env.initial_joint + .96 * direction
+    env.steps = 10
+    release = state.action(env, planner)
+    assert state.releasing and release[7] == 1. and release[2] < 0.
+    assert not counterfactual.releasing and len(calls) == 3
+
+
+def test_rotary_wrist_slip_requires_persistent_observable_disagreement():
+    from atrace.gcp_tracking import ReferenceDepthTracker
+    from atrace.geometry import rotvec_to_mat
+
+    rng = np.random.default_rng(29)
+    x, z = np.meshgrid(np.linspace(.010, .040, 17), np.linspace(.38, .42, 17))
+    face = np.column_stack((x.ravel(), np.zeros(x.size), z.ravel()))
+    origin, axis = np.array([0., 0., .4]), np.array([0., 0., 1.])
+    tracker = ReferenceDepthTracker(face, np.empty((0, 3)), origin, axis, True, rng)
+    tracker.record_grip(True, np.eye(3), origin)
+    for i in range(1, 5):
+        R = rotvec_to_mat(.07 * i * axis)
+        prior = tracker.carried_joint(R, origin)
+        tracker.update(face, rng, angle_prior=prior)
+        tracker.record_grip(True, R, origin)
+        if i == 1:
+            assert tracker.center_in_grip is not None
+    assert tracker.grip_slipped and tracker.center_in_grip is None
+    assert abs(tracker.progress_value) < .03
+
+
+def test_rotary_depth_free_space_distinguishes_disappearance_from_occlusion():
+    from atrace.gcp_tracking import ReferenceDepthTracker
+
+    rng = np.random.default_rng(32)
+    x, y = np.meshgrid(np.linspace(-.024, .024, 13), np.linspace(-.010, .010, 9))
+    face = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, .40)))
+    origin, axis = np.array([0., 0., .4]), np.array([0., 0., 1.])
+    empty = np.empty((0, 3))
+    tracker = ReferenceDepthTracker(face, empty, origin, axis, True, rng)
+    tracker.record_grip(True, np.eye(3), origin)
+    K = np.array([[200., 0., 32.], [0., 200., 32.], [0., 0., 1.]])
+    for depth in [.35, np.nan, .35, .46, .46, .46]:
+        tracker.update(empty, rng, angle_prior=.1, views=[(np.full((64, 64), depth), K, np.eye(4))])
+        tracker.record_grip(True, np.eye(3), origin)
+        if not depth > .4:
+            assert tracker.center_in_grip is not None
+    assert tracker.grip_slipped and tracker.center_in_grip is None
+    assert tracker.progress_value == pytest.approx(tracker.value)
+
+
+def test_rotary_confirmation_recovers_recent_wrist_motion_only_for_supported_pads():
+    from atrace.gcp_tracking import ReferenceDepthTracker
+    from atrace.geometry import rotvec_to_mat
+
+    rng = np.random.default_rng(32)
+    axis, origin = np.array([0., 0., 1.]), np.zeros(3)
+    angles = np.linspace(0., 2*np.pi, 56, endpoint=False)
+    ring = .02*np.column_stack((np.cos(angles), np.sin(angles), np.zeros_like(angles)))
+    tracker = ReferenceDepthTracker(ring, np.empty((0, 3)), origin, axis, True, rng)
+    tracker.record_grip(False, np.eye(3), origin, pad_candidate=True)
+    tracker.record_grip(False, rotvec_to_mat(.02*axis), origin, pad_candidate=True)
+    assert tracker.progress_value == 0.
+    tracker.visible = False
+    tracker.record_grip(True, rotvec_to_mat(.04*axis), origin)
+    assert tracker.progress_value == pytest.approx(.04)
+    tracker.record_grip(False, rotvec_to_mat(.04*axis), origin, opening=True)
+    tracker.record_grip(True, rotvec_to_mat(.12*axis), origin)
+    assert tracker.progress_value == pytest.approx(.04)
+
+
+def test_one_sided_obstruction_and_off_axis_slip_cannot_drive_blind_joint_progress():
+    from atrace.gcp_tracking import ReferenceDepthTracker
+    from atrace.geometry import rotvec_to_mat
+
+    rng = np.random.default_rng(35)
+    axis = np.array([0., 0., 1.])
+    angles = np.linspace(0., 2.*np.pi, 32, endpoint=False)
+    knob = .004 * np.column_stack((np.cos(angles), np.sin(angles), np.zeros_like(angles)))
+    empty = np.empty((0, 3))
+    rotation = np.eye(3)
+    tcp = np.array([-.035, 0., 0.])
+    tracker = ReferenceDepthTracker(knob, empty, np.zeros(3), axis, True, rng)
+    observer = GripStateObserver((-.012, .004), .008)
+    # A still-visible target and an apparently centred template site previously
+    # latched on a single outside pad, even as the wrist rotated in place.
+    for angle in np.deg2rad(np.linspace(0., 35., 36)):
+        rotation = rotvec_to_mat(axis * angle)
+        held = observer.update(0., .020, np.zeros(3), True, observed_eef=(knob-tcp) @ rotation)
+        tracker.record_grip(held, rotation, tcp)
+        tracker.update(empty, rng, angle_prior=tracker.carried_joint(rotation, tcp))
+        assert not held and abs(tracker.progress_value) < np.deg2rad(5.)
+
+    # Legitimate hinge travel keeps its prior. A fixed TCP at this radius is
+    # over 12 mm off the rigid arc, even though the encoders remain obstructed.
+    tracker = ReferenceDepthTracker(knob, empty, np.zeros(3), axis, True, rng)
+    tracker.record_grip(True, np.eye(3), tcp)
+    assert tracker.carried_joint(rotation, rotation @ tcp) == pytest.approx(angle)
+    assert tracker.carried_joint(rotation, tcp) is None
+    tracker.record_grip(True, rotation, tcp)
+    tracker.update(empty, rng, angle_prior=angle)
+    assert tracker.center_in_grip is None and tracker.progress_value == 0.
+
+    # Visual corrections can rebase progress but cannot erase accumulated
+    # lateral drift from a sliding joint's original rail.
+    rail = ReferenceDepthTracker(knob, empty, np.zeros(3), axis, False, rng)
+    rail.record_grip(True, np.eye(3), tcp)
+    for dx in (.004, .008, .011):
+        position = tcp + np.array([dx, 0., .025])
+        assert rail.carried_joint(np.eye(3), position) == pytest.approx(.025)
+        rail.visible = True
+        rail._progress_value = .025
+        rail.record_grip(True, np.eye(3), position)
+    position = tcp + np.array([.013, 0., .040])
+    assert rail.carried_joint(np.eye(3), position) is None
+    rail.record_grip(True, np.eye(3), position)
+    assert rail.center_in_grip is None
+    rail.record_grip(False, np.eye(3), position)
+    rail.record_grip(True, np.eye(3), position)
+    assert rail.center_in_grip is not None
 
 
 def test_stationary_zero_command_leaks_unsaturated_pose_error_and_alpha_caps_stalls():
@@ -313,6 +585,48 @@ def test_single_pad_transition_preserves_payload_wall_pair_until_release(env, mo
     left = False
     env.step(open_action)
     assert not env.payload_owned and not env.pairs[target,wall]
+
+
+def test_supported_release_rewards_opening_and_retreat_and_reverses_on_loss(env, monkeypatch):
+    env.reward_mode = "centered"
+    env.reset(seed=1, kind="place", staged=False)
+    assert env.entry_ok and env.contract.want_held_end == -1 and env.facts["firm"]
+    env.contract.goal_region_ref = env.Rref.T @ (env.target_pos() - env.reference)
+    assert not env._at_target()  # The carried object is still above the support.
+
+    # Isolate the hand terms in step() from target motion and penetration costs.
+    supported = True
+    monkeypatch.setattr(env, "_on_target_support", lambda: supported)
+    monkeypatch.setattr(env.fast_rb, "step", lambda *args: None)
+    monkeypatch.setattr(env, "scan_penetration", lambda: 0.)
+    env.fast_rb.last_substep_max_pen_m = 0.
+    facts = dict(env.facts, width_m=.020, separation_m=.005)
+    env.facts = facts.copy()
+    monkeypatch.setattr(env, "_contacts", lambda: facts.copy())
+    assert env._at_target()
+    env.progress_error = env._target_distance()
+    env.center_potential = env._centered_state()[0]
+    env.release_potential = env._release_potential(True)
+    opening = np.r_[np.zeros(7), 1.]
+
+    facts["width_m"] += .010
+    _, reward, _, info = env.step(opening)
+    assert reward > 0. and not info["goal_satisfied"]
+    facts.update(firm=False, right_target=False, separation_m=.040)
+    _, _, _, info = env.step(opening)
+    assert not info["goal_satisfied"]  # A remaining finger is still in contact.
+    facts.update(left_target=False, separation_m=.010)
+    env.step(opening)
+    for distance in (.020, .030, .036):
+        facts["separation_m"] = distance
+        _, reward, _, info = env.step(opening)
+        assert reward > 0. and info["goal_satisfied"] == (distance > .035)
+    assert env.good_steps == 1
+    released = env.release_potential
+    supported = False
+    _, reward, _, info = env.step(opening)
+    assert reward == pytest.approx(-released - .004)
+    assert not info["goal_satisfied"] and env.good_steps == 0
 
 
 def test_exact_relative_goal_requires_ten_consecutive_settled_steps(env):
@@ -569,10 +883,28 @@ def test_stationary_drawer_sidewall_cannot_observe_prismatic_motion():
         assert not tracker.visible
 
 
+def test_visible_round_rim_tracks_horizontal_displacement_and_rejects_a_sliver():
+    from atrace.gcp_release import _horizontal_rim
+    angles = np.linspace(0., 2. * np.pi, 60, endpoint=False)
+    xy = np.column_stack((np.cos(angles), np.sin(angles)))
+    disk = np.column_stack((np.concatenate([r * xy for r in (.012, .025, .041)]),
+                            np.full(3 * len(angles), .094)))
+    reference = _horizontal_rim(disk)
+    assert reference is not None
+    offset = np.array([.019, -.012, .001])
+    live = _horizontal_rim(disk + offset, reference, reference[0])
+    np.testing.assert_allclose(live[0] - reference[0], offset, atol=1e-6)
+    assert _horizontal_rim(disk[disk[:, 0] > .028] + offset, reference, reference[0]) is None
+
+
 def test_confirmed_place_grasp_survives_darkness_then_releases_on_command(env, monkeypatch):
     from dataclasses import replace
-    _, info = env.reset(seed=6, kind="place", staged=False)
+    obs, info = env.reset(seed=6, kind="place", staged=False)
     assert info["entry_ok"] and env.sensed_hold
+    assert env.grip_observer.stable_ticks == 3
+    assert np.any(obs["payload_pts"][:, 3])
+    action = np.zeros(8)
+    action[7] = -1.
     assert env.tracker.center_in_grip is not None
     anchor = env.tracker.center_in_grip.copy()
     render = env.cameras.render
@@ -584,8 +916,6 @@ def test_confirmed_place_grasp_survives_darkness_then_releases_on_command(env, m
         priors.append(kwargs["grasp_prediction"])
         return update(*args, **kwargs)
     monkeypatch.setattr(env.tracker, "update", capture)
-    action = np.zeros(8)
-    action[7] = -1.
     for _ in range(15):
         env.step(action)
         assert not env.tracker.visible and env.sensed_hold
@@ -599,10 +929,12 @@ def test_confirmed_place_grasp_survives_darkness_then_releases_on_command(env, m
 
 def test_invisible_handoff_cannot_acquire_or_reacquire_a_grasp():
     sensor = GripStateObserver((-.012, .004), .008, carried_at_handoff=True)
+    section = np.array([[-.006, 0., 0.], [0., .002, 0.], [.006, 0., 0.]])
     for _ in range(15):
         assert not sensor.update(0., .014, np.zeros(3), False)
-    assert not sensor.update(0., .014, np.zeros(3), True)
-    assert sensor.update(0., .014, np.zeros(3), True)
+    for _ in range(2):
+        assert not sensor.update(0., .014, np.zeros(3), True, observed_eef=section)
+    assert sensor.update(0., .014, np.zeros(3), True, observed_eef=section)
     assert not sensor.update(0., .040, np.zeros(3), False)
     assert not sensor.update(0., .014, np.zeros(3), False)
 
@@ -645,7 +977,9 @@ def test_loaded_payload_stays_level_in_low_clearance_transport(env):
 
 
 def test_reachable_outer_contact_survives_deeper_pad_candidate(env):
-    _, info = env.reset(seed=984032, kind="turn", staged=False)
+    # This pad-vs-tip corridor was found at the original 42.3 degree start.
+    _, info = env.reset(seed=984032, kind="turn", staged=False,
+                        initial_fraction=.2935317296038395, target_deg=np.rad2deg(.65))
     assert info["entry_ok"]
     for _ in range(130):
         _, _, _, info = env.step(env.expert_action())
@@ -679,6 +1013,8 @@ def test_half_open_goal_sampling_is_bidirectional_for_each_start_bin():
             else:
                 assert np.any(half & (end < start) & (end >= .15) & (end <= .40))
                 assert np.any((end > start) & (end >= .15) & (end <= .40))
+        with pytest.raises(ValueError, match="range"):
+            _door_command(rng, part, None, -2.*part.open)
         rows = np.asarray([_turn_command(rng, part, None, None) for _ in range(1200)])
         mag = np.abs(np.rad2deg(rows[:, 1]))
         assert 30. <= mag.min() < 31. and 79. < mag.max() <= 80.
@@ -719,7 +1055,8 @@ def test_joint_counterfactual_pairs_share_the_original_tracking_error(monkeypatc
     env.hinge = kind != "drawer"
     field = "target_rot_rad" if env.hinge else "target_trans_m"
     slot = 6 if env.hinge else 5
-    env.part = SimpleNamespace(range=(0., 1.4 if env.hinge else .14), handle_point_b=np.ones(3))
+    env.part = SimpleNamespace(range=(0., 1.4 if env.hinge else .14), handle_point_b=np.ones(3),
+                               protrusion=.03, handle_half=(.02, .01))
     env.contract = ContactContract("turn" if kind == "turn" else "push_pull", "target", "frame",
                                    [1., 0., 0.], [0., 0., 1.], **{field: original})
     env.entry_ok, env.evaluation, env.steps, env.horizon, env.initial_joint = True, False, 34, 130, 0.

@@ -147,11 +147,19 @@ def test_a_start_is_run_again_from_the_same_state(tmp_path):
 
 def test_done_on_an_open_part_ends_the_episode_with_the_penalty(env):
     env.reset(1.0)
+    start_left = env.left
     a = np.zeros(ACT_DIM)
     a[-1] = 1.0
     _, _, r, ended, end = env.step(a)
     assert ended and end["stop"] == "done" and not end["closed_at_end"]
-    assert r == pytest.approx(REWARD["done_open"] - REWARD["step"], abs=0.05)
+    # The final physics step can move the drawer and load the arm even with
+    # zero motion commands. Isolate the terminal penalty from those measured costs.
+    force = np.linalg.norm(env.sim.robot.wrench()[0] - env.F0)
+    dense = (REWARD["progress"] * (start_left - end["left"]) / env.left0
+             - REWARD["force"] * max(0., force / REWARD["force_soft"] - 1.)
+             - REWARD["body"] * end["body_steps"] - REWARD["outside"] * end["outside_steps"]
+             - REWARD["step"])
+    assert r - dense == pytest.approx(REWARD["done_open"], abs=1e-9)
     assert end["steps"] == 1
 
 

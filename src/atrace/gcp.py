@@ -182,7 +182,7 @@ class JointTorqueObserver:
 class GripStateObserver:
     """Estimate a grasp from gripper commands, encoders and the visual grasp site.
 
-    At 20 Hz the two pads must obstruct commanded closure for two stable samples.
+    At 20 Hz acquisition needs three stable samples with depth between the pads.
     Opening while closure is commanded clears confidence immediately. Remember
     the previous supported width until the jaws reclose or the caller commands
     release, so the wide-open plateau following a disturbance cannot look held.
@@ -204,14 +204,17 @@ class GripStateObserver:
         """Check this tick's encoders before transporting the previous grasp."""
         threshold = .004 if getattr(self, "legacy", True) else .0025
         return (self.held and gap > requested_width + threshold and
+                gap >= .95 * getattr(self, "rigid_grasp_gap", 0.) - .004 and
                 self.previous_gap is not None and abs(gap - self.previous_gap) <= .0045
                 and not self.widening)
 
-    def update(self, requested_width, gap, site_eef, visible):
+    def update(self, requested_width, gap, site_eef, visible, *, observed_eef=None, reference_eef=None):
         legacy = getattr(self, "legacy", True)  # snapshots from earlier smoke runs
         change = 0. if self.previous_gap is None else gap - self.previous_gap
-        if self.previous_gap is None and self.carried_at_handoff and (visible or legacy):
-            self.stable_ticks, self.held = 2, True
+        if self.previous_gap is None and self.carried_at_handoff and (legacy or visible):
+            # The handoff contract can confirm an existing grasp. Still check
+            # the current encoder obstruction and site before reporting it.
+            self.stable_ticks, self.held = (2 if legacy else 3), True
             self.last_supported_width = gap
         self.previous_gap = gap
         self.blind_ticks = 0 if visible else self.blind_ticks + 1
@@ -235,15 +238,98 @@ class GripStateObserver:
             # Slow encoder settling is still free closure. Resolve a narrow
             # section only after the two pad faces actually stop approaching.
             stable = stable and abs(change) <= .00015
+        required = 2 if legacy else 3
+        if not legacy and (reference_eef is not None or hasattr(self, "pad_evidence_age")):
+            self.pad_evidence_age = 1 + getattr(self, "pad_evidence_age", 100)
+            if requested_width > gap + .003:
+                self.pad_evidence_age = 100
         if legacy:
             supported_site = at_pads and (visible or (self.held and self.blind_ticks <= 3))
+        elif self.held:
+            supported_site = (not visible or at_pads) and gap >= .95 * getattr(self, "rigid_grasp_gap", 0.) - .004
         else:
-            supported_site = (visible and at_pads) or (self.held and not visible)
+            supported_site = False
+            if obstructed and visible and at_pads and observed_eef is not None:
+                points = np.asarray(observed_eef).reshape(-1, 3)
+                # Only points overlapping the physical pad faces can explain
+                # a wide encoder obstruction. Behind the fingertip a target's
+                # outline can span both jaws during a single-pad graze.
+                # A deep grasp site can put the visible face of a tilted
+                # handle just beyond a pad edge. For a site in front of the
+                # fingertips keep the tight crop to reject its mounting face.
+                deep_section = (reference_eef is not None and
+                                self.pad_z[0] <= z <= self.pad_z[1] and abs(y) <= self.pad_y)
+                if deep_section and gap >= .009:
+                    reference = np.asarray(reference_eef).reshape(-1, 3)
+                    # Near the end of a handle the camera sees an oblique
+                    # slice. Its optical edges may lie outside the pad crop.
+                    if len(reference) >= 3:
+                        low, high = np.quantile(reference[:, 1], [.1, .9])
+                        deep_section = min(y-low, high-y) < .25 * (high-low)
+                    else:
+                        deep_section = False
+                margin = .002 if reference_eef is not None and gap >= .009 and not deep_section else .014
+                patch = points[(np.abs(points[:, 1]) <= self.pad_y + margin)
+                               & (points[:, 2] >= self.pad_z[0] - margin)
+                               & (points[:, 2] <= self.pad_z[1] + margin), 0]
+                across = patch[np.abs(patch) <= gap/2 + .004]
+                if len(across) >= 3:
+                    if gap < .009:
+                        # A thin edge can project entirely to one side of its
+                        # centre within the depth/encoder resolution.
+                        supported_site = abs(np.median(across)) <= max(.002, .35 * gap)
+                        if reference_eef is None and not supported_site:
+                            # A thin grasped wall presents mostly its camera-facing
+                            # surface. Several points on its central edge, with
+                            # the measured handoff site between the jaws, still
+                            # explain a stable blocked closure.
+                            central = np.abs(across) < min(.002, .25 * gap)
+                            supported_site = abs(x) < .5 * gap and np.count_nonzero(central) >= 3
+                    else:
+                        # Surface returns need not hit the steel pad faces.
+                        # Allow an oblique view to miss a few mm of each edge,
+                        # but require support toward both measured jaw faces.
+                        half = .5 * gap
+                        tolerance = (min(.009, .65 * half) if deep_section else
+                                     min(.005 if reference_eef is not None else .008, .45 * half))
+                        if reference_eef is None:
+                            supported_site = across.min() <= -half+tolerance and across.max() >= half-tolerance
+                        else:
+                            # A mounted part's base may occupy the far side of
+                            # the loose fingertip crop. Require pad-face support
+                            # at both ends of the actual section. The registered
+                            # handoff depth can fill the final few mm when a jaw
+                            # occludes one edge during approach.
+                            sides = np.array([-half, half])
+                            distance = abs(across[:, None]-sides)
+                            samples = 2 if len(across) >= 12 else 1
+                            seen = (distance <= tolerance).sum(axis=0) >= samples
+                            reference = np.asarray(reference_eef).reshape(-1, 3)
+                            ref_x = reference[(np.abs(reference[:, 1]) <= self.pad_y + margin)
+                                              & (reference[:, 2] >= self.pad_z[0] - margin)
+                                              & (reference[:, 2] <= self.pad_z[1] + margin), 0]
+                            predicted = (abs(ref_x[:, None]-sides) <= tolerance).sum(axis=0) >= samples
+                            bilateral = seen.any() and np.all(seen | (predicted & (distance.min(axis=0) <= tolerance+.004)))
+                            if bilateral:
+                                self.pad_evidence_width = gap
+                                self.pad_evidence_age = 0
+                            # Remember the visible section for the short
+                            # closing transient. A stopped jaw and a persistent
+                            # near-pad return must still support its width.
+                            supported_site = (bilateral or
+                                (seen.any() and self.pad_evidence_age <= 8 and
+                                 abs(gap - self.pad_evidence_width) <= .005 and
+                                 abs(change) <= .002))
         if obstructed and stable and supported_site:
-            self.stable_ticks = min(2, self.stable_ticks + 1)
+            self.stable_ticks = min(required, self.stable_ticks + 1)
         else:
             self.stable_ticks = 0
-        self.held = self.stable_ticks == 2
+        was_held = self.held
+        self.held = self.stable_ticks == required
+        if not legacy and self.held and not was_held and reference_eef is not None:
+            self.rigid_grasp_gap = gap
+        elif not legacy and not self.held:
+            self.rigid_grasp_gap = 0.
         if self.held:
             self.last_supported_width = gap
         return bool(self.held)

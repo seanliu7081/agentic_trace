@@ -8,11 +8,12 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 from hashlib import sha256
 import json
-from multiprocessing import get_context
+from multiprocessing import current_process, get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from lrl_train.gcp_devices import configure_egl_worker, current_egl_uuid, physical_uuids
 
 
 KINDS = ("door", "drawer", "turn", "pick", "place", "planar_push")
@@ -32,19 +33,28 @@ def source_hashes():
     return {str(path.relative_to(ROOT)): sha256(path.read_bytes()).hexdigest() for path in sorted(paths)}
 
 
+def init_worker(gpus, uuids):
+    global worker_gpu, expected_uuid
+    worker_gpu = gpus[(current_process()._identity[0] - 1) % len(gpus)]
+    expected_uuid = uuids[worker_gpu]
+    configure_egl_worker(worker_gpu)
+
+
 def replay(job):
-    gpu, kind, seeds, out_dir = job
-    from lrl_train.render import egl_device
-    egl_device(gpu)
+    kind, seeds, out_dir = job
     from lrl_train.gcp_env import GCPEnv
     rows = []
     with TemporaryDirectory(prefix="gcp-replay-") as layouts:
-        env = GCPEnv(123, layouts, preset="all_5_families", gpu=gpu, evaluation=True,
+        env = GCPEnv(123, layouts, preset="all_5_families", gpu=worker_gpu, evaluation=True,
                      staged_reset_prob=0, horizon=130)
         try:
             for seed in seeds:
                 _, info = env.reset(seed=seed, kind=kind, staged=False)
-                row = dict(seed=seed, kind=kind, entry=info["entry_ok"], dropped=False,
+                actual_uuid = current_egl_uuid()
+                if actual_uuid != expected_uuid:
+                    raise RuntimeError(f"EGL worker on {actual_uuid}, expected {expected_uuid}")
+                row = dict(seed=seed, kind=kind, physical_gpu=worker_gpu, egl_uuid=actual_uuid,
+                           entry=info["entry_ok"], dropped=False,
                            success=False, errors=[], visible=[], held=[], truth=[], estimate=[])
                 if kind == "place":
                     row["fixture"] = env.fixture.fixture_body
@@ -112,6 +122,8 @@ def main():
     p.add_argument("--gpus", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--chunk-size", type=int, default=4)
+    p.add_argument("--p95-limit", type=float, help="override the all-frame P95 limit for every family in its native unit")
+    p.add_argument("--max-limit", type=float, help="override the all-frame maximum limit for every family in its native unit")
     args = p.parse_args()
     if len(set(args.seeds)) != len(args.seeds) or args.chunk_size < 1:
         p.error("seeds must be distinct and chunk-size must be positive")
@@ -119,9 +131,9 @@ def main():
     revision = source_hashes()
     jobs = [(kind, args.seeds[i:i + args.chunk_size])
             for kind in args.kinds for i in range(0, len(args.seeds), args.chunk_size)]
-    with ProcessPoolExecutor(args.workers, mp_context=get_context("spawn")) as pool:
-        files = list(pool.map(replay, [(args.gpus[n % len(args.gpus)], k, s, args.out)
-                                       for n, (k, s) in enumerate(jobs)]))
+    with ProcessPoolExecutor(args.workers, mp_context=get_context("spawn"), initializer=init_worker,
+                             initargs=(args.gpus, physical_uuids(args.gpus))) as pool:
+        files = list(pool.map(replay, [(k, s, args.out) for k, s in jobs]))
     rows = [row for f in files for row in json.loads(f.read_text())]
     report = dict(seeds=args.seeds, physical_gpus=args.gpus, families={}, subsets={}, source_sha256=revision,
                   sources_unchanged=source_hashes() == revision)
@@ -129,14 +141,15 @@ def main():
         cases = [r for r in rows if r["kind"] == kind]
         all_cases = stats(cases)
         metric = all_cases
-        limit = 12. if kind in FREE else 5.
+        limit = args.p95_limit if args.p95_limit is not None else (12. if kind in FREE else 5.)
+        maximum = args.max_limit if args.max_limit is not None else (30. if kind in FREE else None)
         passed = (metric["p95"] is not None and metric["p95"] <= limit
-                  and (kind not in FREE or metric["max"] <= 30.))
+                  and (maximum is None or metric["max"] <= maximum))
         completion = (metric["completed"] / metric["entered"]) if metric["entered"] else 0.
         report["families"][kind] = dict(all=all_cases, scored=metric, completion_rate=completion,
                                         passes_completion_limit=completion >= .80,
                                         dropped_seeds=[r["seed"] for r in cases if r["dropped"]],
-                                        unit="deg" if kind in ("door","turn") else "mm",
+                                        unit="deg" if kind in ("door","turn") else "mm", p95_limit=limit, max_limit=maximum,
                                         passes_frame_error_limits=passed)
     for name, subset in (("overhang_bowl", [r for r in rows if r.get("fixture") == "ucs_ohdrawer"
                                            and "ucs_payload_base" in r["geometry"]]),

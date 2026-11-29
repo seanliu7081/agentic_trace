@@ -6,6 +6,7 @@ target/background segmentation is the sole object-identification input.
 from __future__ import annotations
 
 import copy
+from functools import cached_property
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -549,29 +550,129 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
             return p + self.axis * self.progress_value
         return super().transform(point)
 
-    def record_grip(self, carrying, rotation, position, *, opening=False):
+    def record_grip(self, carrying, rotation, position, *, opening=False, pad_candidate=False):
         newly_grasped = carrying and self.center_in_grip is None
-        if not getattr(self, "legacy", True) and self.axis.any():
+        joint = not getattr(self, "legacy", True) and self.axis.any()
+        if not getattr(self, "legacy", True) and not self.axis.any():
+            if carrying:
+                self.free_release_ticks = None
+                self.release_floor_height = None
+            elif self.center_in_grip is not None and np.linalg.norm(self.translation) > .040:
+                self.free_release_ticks = 0
+                self.release_floor_height = None
+        if joint:
+            # Keep the wrist/angle pair from first optical pad support while
+            # the encoder is settling. Only a subsequently confirmed grasp can
+            # use it. Otherwise the confirmation delay permanently loses the
+            # first few degrees of a weakly observable rotary motion.
+            pending = getattr(self, "candidate_rotary_grip", None)
+            if newly_grasped and pending is not None and self.hinge and not self.visible:
+                R0, p0, val0, _ = pending
+                twist = mat_to_rotvec(rotation @ R0.T) @ self.axis
+                attached = self.origin + rotvec_to_mat(twist*self.axis) @ (p0-self.origin)
+                if abs(twist) <= .15 and np.linalg.norm(position-attached) <= .012:
+                    self._progress_value = float(val0 + twist)
+            if carrying or not pad_candidate or opening:
+                self.candidate_rotary_grip = None
+            elif self.hinge and np.linalg.norm(np.cross(position-self.origin, self.axis)) < .060:
+                if pending is None or pending[-1] >= 8:
+                    self.candidate_rotary_grip = (rotation.copy(), position.copy(), self.progress_value, 0)
+                else:
+                    self.candidate_rotary_grip = (*pending[:3], pending[-1]+1)
+            if not carrying:
+                self.grip_slipped = False
+                self.grip_manifold = None
+                self.grip_p0 = None
+                self.grip_disagreement = 0.
+                self.grip_disagreement_ticks = 0
+                self.grip_missing_ticks = 0
+            elif getattr(self, "grip_slipped", False):
+                # A continuously obstructed encoder cannot rearm a slipped grip.
+                return
             if carrying:
                 self.released_joint = False
             elif self.center_in_grip is not None:
                 self.released_joint = bool(opening)
         super().record_grip(carrying, rotation, position)
-        if not getattr(self, "legacy", True) and self.axis.any() and self.grip_R0 is not None:
+        if joint and self.grip_R0 is not None:
+            if newly_grasped or (getattr(self, "grip_manifold", None) is None and self.visible):
+                # Acquisition geometry remains fixed even when a fresh depth
+                # registration corrects the encoder-to-progress offset below.
+                self.grip_manifold = (np.array(rotation, copy=True), np.array(position, copy=True))
             if newly_grasped or self.visible:
                 self.grip_R0 = np.array(rotation, copy=True)
                 self.grip_p0 = np.array(position, copy=True)
                 self.grip_val0 = self.progress_value
 
     def carried_joint(self, rotation, position):
-        """A pure rigid-grasp prediction in the reference joint coordinate."""
+        """Predict joint travel while the TCP follows the measured grasp's screw."""
         if self.grip_R0 is None:
             return None
+        if not getattr(self, "legacy", True) and self.axis.any():
+            manifold = getattr(self, "grip_manifold", None)
+            if manifold is None:
+                return None
+            R0, p0 = manifold
+            if self.hinge:
+                angle = mat_to_rotvec(rotation @ R0.T) @ self.axis
+                expected = self.origin + rotvec_to_mat(angle * self.axis) @ (p0 - self.origin)
+            else:
+                expected = p0
+            offset = np.asarray(position) - expected
+            lateral = offset - self.axis * (offset @ self.axis)
+            if np.linalg.norm(lateral) > .012:
+                self.record_grip(False, rotation, position)
+                self.grip_slipped = True
+                return None
         if self.hinge:
             return self.carried_angle(rotation)
         if self.axis.any() and getattr(self, "grip_p0", None) is not None:
             return float(self.grip_val0 + self.axis @ (position - self.grip_p0))
         return None
+
+    def _check_rotary_grip(self, previous, prior, innovation, views):
+        """Invalidate an axial wrist prior on repeated independent depth evidence."""
+        if not self.hinge or prior is None or getattr(self, "grip_manifold", None) is None:
+            return
+        _, p0 = self.grip_manifold
+        if np.linalg.norm(np.cross(p0 - self.origin, self.axis)) > .060:
+            return
+        # On a short lever arm an empty wrist turn can satisfy the screw
+        # constraint. Only accumulate resolved angular corrections opposing
+        # measured wrist travel, not the motion of a temporarily hidden target.
+        delta = 0. if innovation is None else innovation
+        if abs(delta) >= np.deg2rad(1.) and delta * (prior - previous) < 0.:
+            old = getattr(self, "grip_disagreement", 0.)
+            same = delta * old > 0.
+            self.grip_disagreement = delta + (old if same else 0.)
+            self.grip_disagreement_ticks = 1 + (getattr(self, "grip_disagreement_ticks", 0) if same else 0)
+        else:
+            self.grip_disagreement = 0.
+            self.grip_disagreement_ticks = 0
+
+        missing = False
+        if not self.visible and views and len(self.model) >= 6:
+            # A depth return *behind* the predicted visible surface is
+            # positive free-space evidence. Holes, fingers in front, and
+            # off-screen points never vote for a missing grasp.
+            points = self._model_at([prior])[0]
+            for view in views:
+                uv, z, valid = _depth_pixels(points, view)
+                pixels, ix = np.unique(uv[valid], axis=0, return_index=True)
+                if len(ix) < 6:
+                    continue
+                measured = view[0][pixels[:, 1], pixels[:, 0]]
+                dz = measured - z[valid][ix]
+                clear = np.count_nonzero(dz > .012)
+                if clear >= 6 and clear > .75 * np.count_nonzero(dz >= -.006):
+                    missing = True
+                    break
+        self.grip_missing_ticks = 1 + getattr(self, "grip_missing_ticks", 0) if missing else 0
+        if ((self.grip_disagreement_ticks >= 2 and abs(self.grip_disagreement) >= np.deg2rad(7.))
+                or self.grip_missing_ticks >= 3):
+            self.record_grip(False, None, None)
+            self.grip_slipped = True
+            self._progress_value = self.value
 
     def _foreground(self, points, expected):
         local = self._filter_foreground(points, expected, pad=.045, free=not self.axis.any())
@@ -597,11 +698,13 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
         self.visible = False
         self.observed = np.empty((0, 3))
         if self.axis.any():
-            center = self.progress_value if angle_prior is None else angle_prior
+            previous = self.progress_value
+            center = previous if angle_prior is None else angle_prior
             expected = self._model_at(np.unique([center, self.progress_value])).reshape(-1, 3)
             local = (self._foreground(points, expected) if len(expected) else np.empty((0, 3)))
             local = _sample_surface(local, 2000, rng, scale=.0025)
-            self._register_joint(local, views, angle_prior, camera_points)
+            innovation = self._register_joint(local, views, angle_prior, camera_points)
+            self._check_rotary_grip(previous, angle_prior, innovation, views)
             return
         if grasp_prediction is not None:
             if isinstance(grasp_prediction, tuple):
@@ -627,10 +730,14 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
         local = cloud[np.all((cloud >= expected.min(axis=0) - pad) &
                              (cloud <= expected.max(axis=0) + pad), axis=1)]
         plane = self.support_planes[i]
-        if plane is not None:
-            local = local[_above_plane(local, plane) > .005]
-        elif self.support_z is not None:
-            local = local[np.abs(local[:, 2] - self.support_z) > .005]
+        # A plane below the handoff can be a shelf above the destination.
+        # The fixed background still removes that shelf after transport.
+        released = getattr(self, "free_release_ticks", None)
+        if released is None or released < 4:
+            if plane is not None:
+                local = local[_above_plane(local, plane) > .005]
+            elif self.support_z is not None:
+                local = local[np.abs(local[:, 2] - self.support_z) > .005]
         fixed = self.fixed_depth[i]
         if fixed is not None and views and np.allclose(views[0][2], fixed[1]):
             uv, z, valid = _depth_pixels(local, views[0])
@@ -640,6 +747,10 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
             local = local[keep]
         if len(local):
             local = local[self.camera_background[i].query(local)[0] > .0045]
+        if released is not None and released >= 4 and plane is not None:
+            above = local[_above_plane(local, plane) > .005]
+            if len(above) >= 12:
+                local = above
         return _sample_surface(local, 1200, rng, scale=.002)
 
     def _associate(self, local, predicted, views):
@@ -654,6 +765,23 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
             refresh_surfaces(self, clouds, camera_views, rng)
         else:
             register_surfaces(self, clouds, camera_views)
+
+    @cached_property
+    def distinctive_rotary_surface(self):
+        """Does the handoff depth template distinguish the two sides of the shaft?"""
+        if not self.hinge or not len(self.model):
+            return False
+        radii = np.linalg.norm(self._arm, axis=1)
+        if radii.max() >= .080:
+            return False
+        opposite = self._model_at([np.pi])[0]
+        distances = cKDTree(self.model).query(opposite)[0]
+        # A larger angular search is useful when the observed sides are more
+        # distinct than the motion that search could add. For a symmetric rim,
+        # a different angle can explain the same few depth pixels.
+        rms_radius = np.sqrt(np.mean(radii**2))
+        wide_sweep = 2.*np.sin(.24/2.)*rms_radius
+        return np.quantile(distances, .75) > max(.0025, wide_sweep)
 
     def _register_joint(self, local, views, angle_prior, camera_points=None):
         """Register the measured surfaces along their known unit screw."""
@@ -675,7 +803,11 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
             return
         # Search around the measured wrist prediction and include the previous
         # pose, so a moving wrist cannot drag a stationary visible surface.
-        span = .12 if self.hinge else .020
+        # On a compact rotary surface the same angular displacement moves
+        # an observed edge by only a few millimetres. Scale the angular
+        # search to the spatial resolution of those measured edges.
+        compact_rotary = views and self.distinctive_rotary_surface
+        span = .24 if compact_rotary else (.12 if self.hinge else .020)
         values = np.unique(np.r_[center + np.linspace(-span, span, 25), previous])
         models = self._model_at(values)[:, seen]
         normals = self.normals0[seen]
@@ -706,14 +838,15 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
         costs = np.average(np.minimum(residual[:, supported], .013), axis=1, weights=weights)
         # Depth quantization makes differences below a fraction of a
         # millimetre inconclusive. Prefer continuity within this noise band.
-        costs += .00045 * np.minimum(np.abs(values-center) / span, 1.)
+        continuity = .00012 if compact_rotary else .00045
+        costs += continuity * np.minimum(np.abs(values-center) / span, 1.)
         minimum = int(costs.argmin())
         best = minimum
         if views:
             # Several depths from a single surface share quantization and
             # calibration errors. Six neighbouring returns can all prefer
             # the same spurious edge by a fraction of a millimetre.
-            near = costs <= costs[best] + .00040
+            near = costs <= costs[best] + (.00018 if compact_rotary else .00040)
             if np.ptp(values[near]) > .85*span:
                 return
             closest = np.flatnonzero(near)[np.argmin(np.abs(values[near]-center))]
@@ -731,6 +864,7 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
         if len(np.unique(index[matched])) < 6:
             return
         self._associate(local, predicted, views)
+        innovation = float(value - center)
         if views:
             # Convert the innovation to normal motion of the *observed*
             # surface. A several-degree correction on a short moment arm can
@@ -754,3 +888,4 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
                         return
         self.value = self._progress_value = float(value)
         self.visible = True
+        return innovation

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import mujoco
 import numpy as np
+from .gcp_device_scope import GPU_MINOR, SCOPE_ENV, scoped_egl_ordinal
 
 HEAD, WRIST = "agentview", "robot0_eye_in_hand"     # atrace.sim_iface.HEAD_CAMERA, WRIST_CAMERA
 
@@ -25,16 +26,20 @@ CFG = {
     "size": 96,                    # T  px, square images (the harness captures 512)
     "max_geom": 2000,              # T  scene buffer (robosuite's context: 1000; LIBERO layouts hold a few hundred)
 }
-GPU_MINOR = {0: 3, 1: 2, 2: 1, 3: 0, 4: 7, 5: 6, 6: 5, 7: 4}   # M  nvidia-smi index -> /dev/nvidia minor (EGL device);
-                                                                #    scripts/run_episode.py
 
 
 def egl_device(gpu):
     """Render on nvidia-smi GPU `gpu`. robosuite asserts at import that MUJOCO_EGL_DEVICE_ID appears in a non-empty
     CUDA_VISIBLE_DEVICES; a process that renders only (no CUDA) gets that device listed after its own."""
+    os.environ["PYOPENGL_PLATFORM"] = "egl"
+    if SCOPE_ENV in os.environ:
+        # Scope selection uses a driver UUID. Never append the selected EGL
+        # ordinal to the independent CUDA visible-device list.
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(scoped_egl_ordinal(int(gpu)))
+        return
     minor = str(GPU_MINOR[int(gpu)])
     os.environ["MUJOCO_EGL_DEVICE_ID"] = minor
-    os.environ["PYOPENGL_PLATFORM"] = "egl"
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     if cvd and minor not in cvd.split(","):
         os.environ["CUDA_VISIBLE_DEVICES"] = f"{cvd},{minor}"
