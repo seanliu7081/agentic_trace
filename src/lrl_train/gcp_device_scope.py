@@ -21,14 +21,14 @@ class PathRule(ct.Structure):
     _fields_ = [("allowed_access", ct.c_uint64), ("parent_fd", ct.c_int32)]
 
 
-def device_inventory(physical_gpus):
+def _device_inventory(physical_gpus):
     """Read the kernel's device assignments without opening a GPU node."""
     devices = {}
     for info in Path("/proc/driver/nvidia/gpus").glob("*/information"):
         fields = dict(line.split(":", 1) for line in info.read_text().splitlines() if ":" in line)
         devices[int(fields["Device Minor"])] = (fields["GPU UUID"].strip(), fields["Bus Location"].strip())
     uuids, nodes = {}, []
-    for physical in parse_gpus(physical_gpus):
+    for physical in physical_gpus:
         # NVML can enumerate device nodes even with nvidia-smi -i. Bootstrap
         # the allowlist from this host's verified PCI order before loading it.
         minor = GPU_MINOR[physical]
@@ -50,7 +50,20 @@ def device_inventory(physical_gpus):
     return uuids, nodes
 
 
+def device_inventory(physical_gpus):
+    return _device_inventory(parse_gpus(physical_gpus))
+
+
 def apply_scope(physical_gpus):
+    return _restrict_to_devices(device_inventory(physical_gpus))
+
+
+def apply_episode_scope(physical_gpu):
+    """Restrict both rendering and compute to the caller's single physical GPU."""
+    return _restrict_to_devices(_device_inventory((physical_gpu,)))
+
+
+def _restrict_to_devices(inventory):
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "aarch64"):
         raise RuntimeError("GCP device isolation requires the Linux Landlock syscall ABI")
     # Landlock restricts future opens. A pre-opened GPU descriptor could survive it.
@@ -65,7 +78,7 @@ def apply_scope(physical_gpus):
     if inherited:
         raise RuntimeError(f"Install the GCP device scope before opening GPU descriptors: {inherited}")
 
-    uuids, allowed_gpu_nodes = device_inventory(physical_gpus)
+    uuids, allowed_gpu_nodes = inventory
     libc = ct.CDLL(None, use_errno=True)
 
     def checked(result):

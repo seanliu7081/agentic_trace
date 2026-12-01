@@ -114,13 +114,19 @@ def test_worker_label_and_counterfactual_leave_real_teacher_and_actor_state_unch
     try:
         _, info = env.reset(seed=602401, kind="turn", target_deg=75., staged=False)
         assert info["entry_ok"]
-        for _ in range(110):
-            before = registers()
-            alternative = env.counterfactual_expert(with_metadata=True, workspace=queries)
-            assert before == registers()
-            if alternative is not None:
-                break
-            env.step(env.expert_action())
+        before = registers()
+        assert env.counterfactual_expert(with_metadata=True, workspace=queries) is None
+        assert before == registers()
+        # Stage the shaft at a physical pose shared by the stop/continue
+        # contracts. Refresh both the contacts and depth observation there.
+        span = abs(env.part.range[1] - env.part.range[0])
+        near = max(np.deg2rad(25.), .30 * span)
+        far = min(max(env.part.range) - env.initial_joint, np.deg2rad(85.), .80 * span)
+        env.ss.set_joint(env.part.joint, env.initial_joint + .5 * (near + far))
+        env.step(np.r_[np.zeros(7), 1.])
+        before = registers()
+        alternative = env.counterfactual_expert(with_metadata=True, workspace=queries)
+        assert before == registers()
         assert alternative is not None
         nominal = env.teacher_query_view(queries).expert_action()
         duplicate = env.teacher_query_view(queries).expert_action()
@@ -157,3 +163,115 @@ def test_worker_label_and_counterfactual_leave_real_teacher_and_actor_state_unch
         assert env.teacher_axial_needed is None and env.teacher_rotary_mpc is None
     finally:
         env.close()
+
+
+def test_place_label_retracts_after_supported_dwell_and_survives_small_motion():
+    from atrace.gcp import ContactContract
+    from lrl_train.gcp_env import GCPEnv
+    from lrl_train.gcp_teacher import TeacherQueryWorkspace
+
+    env = object.__new__(GCPEnv)
+    env.entry_ok = True
+    env.kind, env.key, env.starts, env.steps = "place", ("place", 31), 2, 54
+    env.contract = ContactContract("place", "obj", "fixture", goal_region_ref=np.zeros(3),
+                                   region_half_extents=(.025, .040, .0), trans_tolerance=.012)
+    env.reference = env.p0 = np.zeros(3)
+    env.Rref = np.eye(3)
+    env.bid = 0
+    env.d = SimpleNamespace(xmat=np.eye(3).reshape(1, 9))
+    env.core = SimpleNamespace(p_des=np.zeros(3), R_des=np.eye(3))
+    env.fast_rb = SimpleNamespace(eef_pose=lambda: (np.eye(3), np.zeros(3)), finger_opening=lambda: .046)
+    env.approach = np.array([1., 0., 0.])
+    env.fixture = SimpleNamespace(sill_height=.0)
+    env.teacher_place_release = None
+    obj = np.array([.030, .047, .0])  # Inside the rounded tolerance band near a corner.
+    env.target_pos = lambda: obj
+    env._on_target_support = lambda: True
+    ws = TeacherQueryWorkspace()
+    for tick in range(11):
+        view = env.teacher_query_view(ws)
+        ws.prime_label(view)
+        act = view._place_teacher_action(*env.fast_rb.eef_pose())
+        assert view.teacher_place_release[2] == 54 and act[7] > .5
+        assert act[0] == (0. if tick < 8 else -1.)
+        env.steps += 1
+        obj[1] = .060  # outside acquisition tolerance but still supported
+        ws.remember(env, view, False)
+        assert env.teacher_place_release is None
+    env._on_target_support = lambda: False
+    obj[1] = .080
+    ws.remember(env, view, False)
+    moved = env.teacher_query_view(ws)
+    ws.prime_label(moved)
+    assert moved.teacher_place_release is None
+    assert moved._place_teacher_action(*env.fast_rb.eef_pose())[7] == -1.
+
+
+def test_door_label_commits_measured_one_pad_and_discards_distant_lost_contact():
+    from lrl_train.gcp_env import GCPEnv
+    from lrl_train.gcp_teacher import TeacherQueryWorkspace
+
+    env = object.__new__(GCPEnv)
+    env.entry_ok = True
+    env.kind, env.key, env.starts, env.steps = "door", ("door", 7), 1, 27
+    env.contract = SimpleNamespace(target_rot_rad=.9, rot_tolerance=.08, want_held_end=-1)
+    env.part = SimpleNamespace(open=1., closed=0., joint="hinge", handle_half=(.005, .012))
+    env.axis, env.anchor = np.array([0., 0., 1.]), np.array([-.3, 0., 0.])
+    env.hinge = True
+    env.ss = SimpleNamespace(_adr=lambda joint: (0, 0))
+    env.bid, env.d = 0, SimpleNamespace(qvel=np.zeros(1), xmat=np.eye(3).reshape(1, 9))
+    env.contact_R = np.eye(3)
+    env.entry_hypothesis = "arc"
+    env.teacher_grip_seated = env.teacher_contact_acquired = env.teacher_release_pending = False
+    env.teacher_release_width = 0.
+    env.progress = lambda: (0., .03)
+    tcp = np.array([.009, 0., .003])
+    env.p_contact = lambda: np.zeros(3)
+    env.fast_rb = SimpleNamespace(eef_pose=lambda: (np.eye(3), tcp), finger_opening=lambda: .018)
+    env.facts = dict(firm=False, left_target=True, right_target=False)
+    env.command_width = .012
+    ws = TeacherQueryWorkspace()
+    previous = env.teacher_query_view(ws)
+    previous.teacher_grip_seated = True
+    ws.remember(env, previous, False)
+    view = env.teacher_query_view(ws)
+    ws.prime_label(view)
+    assert view.teacher_grip_seated and view.teacher_contact_acquired
+    assert view._swing_teacher_action(*env.fast_rb.eef_pose())[7] == -1.
+    assert not env.teacher_grip_seated and not env.teacher_contact_acquired
+    env.facts["left_target"] = False
+    tcp[0] = .028
+    env.steps += 1
+    ws.remember(env, view, False)
+    next_label = env.teacher_query_view(ws)
+    ws.prime_label(next_label)
+    assert not next_label.teacher_grip_seated and not next_label.teacher_contact_acquired
+    assert next_label._swing_teacher_action(*env.fast_rb.eef_pose())[7] == 1.
+
+
+def test_unlatched_rotary_query_prefers_safe_canonical_side_before_firm(monkeypatch):
+    from lrl_train import gcp_teacher as teacher
+
+    planner = object.__new__(teacher.GripRollout)
+    planner.robot = SimpleNamespace(set_penetration_pairs=lambda _: None)
+    planner.qadr = planner.dadr = 0
+    planner.state = planner.state_spec = None
+    monkeypatch.setattr(teacher.mujoco, "mj_getState", lambda *args: None)
+    env = SimpleNamespace(kind="turn", pairs=None, m=None, d=SimpleNamespace(qpos=[0.], qvel=[0.]),
+                          initial_joint=0., contract=SimpleNamespace(target_rot_rad=.9), axis=np.array([0., 0., 1.]),
+                          anchor=np.zeros(3), p_contact=lambda: np.zeros(3), entry_ok=True,
+                          fast_rb=SimpleNamespace(finger_opening=lambda: .020, last_substep_max_pen_m=0.),
+                          facts=dict(firm=False, left_target=True, right_target=False), sensed_hold=False,
+                          command_width=.020, slip_lost=False, regrasped=False)
+    assert teacher.TeacherQueryWorkspace.locked(env)
+    for difference, expected in [(.001, 1.), (-.001, 1.), (.15, -1.)]:
+        def forecast(env, nominal, params, *args):
+            side = params[0] if params is not None else 0.
+            progress = .06 if side == 1. else .06 + difference if side == -1. else 0.
+            return teacher.GripPrediction(progress, .2, 1., .0001, .002, .002, .005)
+        monkeypatch.setattr(planner, "_forecast", forecast)
+        assert planner.select(env, np.zeros(8))[0] == expected
+        if abs(difference) < .01:
+            assert planner.select(env, np.zeros(8), (-1.,))[0] == -1.
+    env.facts["left_target"] = False
+    assert not teacher.TeacherQueryWorkspace.locked(env)

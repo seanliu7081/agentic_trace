@@ -12,51 +12,107 @@ from atrace.geometry import mat_to_rotvec, rotvec_to_mat
 from .fast_sim import FastSimRobot
 
 
+def lever_contact_action(env, approach_action, rotation, contact, angle, dt):
+    """Transport an eccentric grip on its rigid arc with continuous rate feedback."""
+    goal = env.contract.target_rot_rad
+    error = goal - angle
+    velocity = env.d.qvel[env.ss._adr(env.part.joint)[1]]
+    tolerance = env.contract.rot_tolerance
+    touch = env.facts["left_target"] or env.facts["right_target"]
+    engaged = env.grasp_latched or env.sensed_hold or (
+        touch and env.facts["separation_m"] < .020 and env.command_width < .025)
+    if env.teacher_release_pending and abs(error) > tolerance and error * velocity < 0.:
+        env.teacher_release_pending = False
+    if engaged and abs(error - dt * velocity) < .65 * tolerance:
+        env.teacher_release_pending = True
+    if env.teacher_release_pending:
+        target = contact - .05 * env.contact_R[:, 2]
+        retreat = np.clip(rotation.T @ (target - env.core.p_des) / .008, -1., 1.)
+        return np.r_[retreat, 0., 0., 0., 1., 1.].astype(np.float32)
+    if not engaged:
+        return approach_action
+
+    # Desired shaft speed decays with position error. A slipping or stalled
+    # part gets more lead continuously, within the wrist's compliance range.
+    rate_error = np.clip(2.5 * error, -.6, .6) - velocity
+    twist = np.clip(.90 * error + .08 * rate_error, -.14, .14)
+    desired = rotvec_to_mat(env.axis * (angle + twist)) @ env.contact_R
+    lead = np.clip(error + .14 * rate_error, -.38, .38)
+    target = env.anchor + rotvec_to_mat(env.axis * lead) @ (contact - env.anchor)
+    return np.clip(np.r_[rotation.T @ (target - env.core.p_des) / .008,
+                         rotation.T @ mat_to_rotvec(desired @ env.core.R_des.T) / np.deg2rad(4.5),
+                         1., -1.], -1., 1.).astype(np.float32)
+
+
 class TeacherQueryWorkspace:
     """An isolated simulation scratchpad for a worker's supervision-only queries."""
     def __init__(self):
         self.planner = None
         self.source_robot = None
         self.joint = None
-        self.choice = None
+        self.clear_episode()
+
+    def clear_episode(self):
+        self.key = None
+        self.place_release = None
+        self.mechanism = None
         self.axial = None
+        self.choice = None
+        self.firm = False
+
+    @staticmethod
+    def label_key(env):
+        return (env.key, env.starts, env.steps, env.contract.target_rot_rad,
+                getattr(env.contract, "target_trans_m", 0.))
 
     @staticmethod
     def locked(env):
-        return (env.kind == "turn" and env.entry_ok and env.facts["firm"]
-                and env.command_width < .04 and not (env.slip_lost and not env.regrasped)
-                and env.fast_rb.last_substep_max_pen_m < .001)
+        return (env.kind == "turn" and env.entry_ok and env.command_width < .04
+                and (env.facts["firm"] or env.sensed_hold or env.facts["left_target"] or env.facts["right_target"])
+                and not (env.slip_lost and not env.regrasped) and env.fast_rb.last_substep_max_pen_m < .001)
 
     def remember(self, env, teacher, was_locked):
-        """Carry only a load proposal across a physically observed bilateral step."""
-        key = env.key, env.starts, env.steps, env.contract.target_rot_rad
+        """Commit label memory only after observing the step the actor actually took."""
+        if not env.entry_ok:
+            self.clear_episode()
+            return
+        next_key = self.label_key(env)
+        continuous = self.key is not None and self.key[:2] == next_key[:2] and self.key[3:] == next_key[3:]
+        prior_firm = continuous and self.firm
+        self.key = next_key
+        if env.kind == "place":
+            self.place_release = env._supported_place_release(teacher.teacher_place_release)
+            return
+        if getattr(env, "part", None) is not None:
+            self.mechanism = env._confirmed_teacher_grip(teacher)
+        if env.kind != "turn":
+            return
         plan = teacher.teacher_rotary_mpc
-        # The advanced solver can bridge short, physically observed one-pad
-        # intervals. The label cannot assert a grasp that has disappeared.
-        supported = (env.sensed_hold or env.facts["left_target"] or env.facts["right_target"])
-        keep_plan = (plan is not None and supported and env.command_width < .04
-                     and not (env.slip_lost and not env.regrasped))
+        supported = self.locked(env)
         have_released = (plan is not None and plan.releasing and env.command_width >= .04 and
                          abs(env.contract.target_rot_rad - env.progress()[1]) <= env.contract.rot_tolerance)
-        self.axial = key, teacher.teacher_axial_needed, deepcopy(plan) if keep_plan or have_released else None
-        self.choice = key, None, -100, None
-        if (was_locked and self.locked(env) and not teacher.teacher_release_pending
-                and (teacher.teacher_load is not None or teacher.teacher_last_side_load is not None)):
-            self.choice = key, teacher.teacher_load, teacher.teacher_load_step, teacher.teacher_last_side_load
+        self.axial = teacher.teacher_axial_needed, deepcopy(plan) if supported or have_released else None
+        self.firm = bool(env.facts["firm"])
+        self.choice = None, -100, None
+        # A confirmed grasp breaking is distinct from the single-pad approach
+        # before opposition first develops. Replan after that physical loss.
+        if supported and not (prior_firm and not self.firm) and not teacher.teacher_release_pending:
+            self.choice = (teacher.teacher_load if was_locked else None, teacher.teacher_load_step,
+                           teacher.teacher_last_side_load)
 
     def prime_label(self, view):
-        # A label cannot assert that an unexecuted grasp, brake or release occurred.
-        # Keep the four-tick planning cadence only while real pad contact persists.
-        if self.axial is not None:
-            key, needed, plan = self.axial
-            if key == (view.key, view.starts, view.steps, view.contract.target_rot_rad):
-                view.teacher_axial_needed, view.teacher_rotary_mpc = needed, deepcopy(plan)
-        if self.choice is not None:
-            key, load, tick, side = self.choice
-            if key == (view.key, view.starts, view.steps, view.contract.target_rot_rad):
-                if not self.locked(view):
-                    load, tick, side = None, -100, None
-                view.teacher_load, view.teacher_load_step, view.teacher_last_side_load = load, tick, side
+        if self.key != self.label_key(view):
+            return
+        if view.kind == "place":
+            view.teacher_place_release = deepcopy(self.place_release)
+        if self.mechanism is not None and getattr(view, "part", None) is not None:
+            (view.teacher_grip_seated, view.teacher_contact_acquired,
+             view.teacher_release_pending, view.teacher_release_width) = self.mechanism
+        if view.kind == "turn" and self.axial is not None:
+            needed, plan = self.axial
+            view.teacher_axial_needed, view.teacher_rotary_mpc = needed, deepcopy(plan)
+            load, tick, side = self.choice if self.locked(view) else (None, -100, None)
+            view.teacher_load, view.teacher_load_step, view.teacher_last_side_load = load, tick, side
 
     def for_env(self, env):
         if self.source_robot is not env.fast_rb or self.joint != env.part.joint:
@@ -255,7 +311,9 @@ class GripRollout:
         best = (-np.inf, 0., None)
         same_side = None
         old_side = prev_load[0] if prev_load is not None else 0.
-        locked = (env.facts["firm"] and not (env.slip_lost and not env.regrasped))
+        locked = TeacherQueryWorkspace.locked(env)
+        old_side = old_side if locked else 0.
+        preferred_side = old_side or 1.
         opposed = [(*params, .020, 0., 0.) for params in
                    product((1., -1.), (.006, .018), (.005, .016, .035), (.050, .11))]
         # Probe weaker, stronger and more nearly normal pad loading. Each
@@ -277,13 +335,20 @@ class GripRollout:
                      + .024*trial.bilateral - .75*max(0., trial.slip-.035))
             if score > best[0]:
                 best = score, trial.progress, params
-            if (locked and old_side and params is not None and params[0] == old_side
+            if (params is not None and params[0] == preferred_side
                     and trial.bilateral >= .5 and trial.slip < .055 and trial.penetration < .001
                     and trial.progress > 0. and (same_side is None or score > same_side[0])):
                 same_side = score, trial.progress, params
         # A reversal for a sub-degree advantage costs the contact maintained by
         # the active pad. Unsafe, sliding, or unproductive candidates get no preference.
-        selected = same_side[2] if self._prefer_active_side(old_side, best, same_side) else best[2]
+        selected = best[2]
+        if old_side:
+            if self._prefer_active_side(old_side, best, same_side):
+                selected = same_side[2]
+        elif same_side is not None:
+            score, progress, load = same_side
+            if score >= best[0] - .012 and progress >= min(.88*best[1], best[1] - .012):
+                selected = load
         if not try_seating or seated is not None:
             return selected
         # An offset lever can need several ticks of seating before torque

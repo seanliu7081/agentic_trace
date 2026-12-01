@@ -216,7 +216,7 @@ class Planner:
             d = q - a
             n = np.abs(d).max()
             new = a + d * min(1.0, step / max(n, 1e-9))
-            if self.edge_ok(a, new, margins, exclude, finger):
+            if self.path_ok([new], margins, exclude, finger)[0] and self.edge_ok(a, new, margins, exclude, finger):
                 T.append(new)
                 P.append(i)
                 return len(T) - 1, np.abs(new - q).max() < 1e-6

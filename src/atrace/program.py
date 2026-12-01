@@ -81,6 +81,10 @@ finish_condition: one sentence describing what the scene must look like when the
 """
 
 _STR = {"type": "string"}
+R1_PART_GROUNDING = """For a pull, identify the actual feature the fingers can surround. If there is a handle,
+give it its own part id, point at the middle of the visible bar and include 'handle' among its segmentation prompts.
+Use the handle as the pull stage's object. When the task also puts an object inside, give the receptacle its own
+destination id. For a push, point at the accessible moving front or door."""
 _NSTR = {"type": ["string", "null"]}
 _NINT = {"type": ["integer", "null"]}
 
@@ -319,6 +323,21 @@ PLACE_POSE_SCHEMA_UNIFIED = {
                    "entry": {"type": "string", "enum": ENTRY_WORDS}, "why": _STR},
 }
 
+PLACE_POSE_INSTRUCTIONS_R1 = f"""Choose how a Franka Panda should carry the named object to its destination.
+IMAGE 1 is the current head camera. Give the pixel x,y (0..{IMG-1}, origin top left) on the support where the
+object's centre should rest. For an open drawer or cabinet, point at the floor inside the requested compartment.
+For a plate, point at its free top surface. The hand stays closed until it reaches the expected support depth.
+Give long_side as the object's desired long-axis direction in this image: left_right, near_far, diagonal_rising,
+diagonal_falling or any. Choose entry from_above if there is open space overhead. For a roofed cavity choose
+from_camera_side, from_image_left or from_image_right according to the open mouth. Choose down_then_in if the
+hand should first lower outside an overhanging drawer or handle and then slide in. Explain the choice briefly."""
+
+PLACE_POSE_SCHEMA_R1 = {
+    **PLACE_POSE_SCHEMA_UNIFIED,
+    "properties": {**PLACE_POSE_SCHEMA_UNIFIED["properties"], "entry": {"type": "string", "enum": [
+        "from_above", "from_camera_side", "from_image_left", "from_image_right", "down_then_in"]}},
+}
+
 PLACE_LOOK_INSTRUCTIONS = f"""You are System 1 (the planner) of a robot manipulation system. The robot has just put an object down
 and moved its hand away. You get the task instruction, the stage (the object, the reference, the relation to reach),
 what System 2 measured while putting it down (where it aimed, whether the descent ended on contact), the earlier
@@ -339,6 +358,9 @@ evidence: one or two short sentences.
 Never output metric numbers."""
 
 PLACE_LOOK_INSTRUCTIONS_UNIFIED = PLACE_LOOK_INSTRUCTIONS.replace(_POINT_RULES, _POINT_RULES_UNIFIED)
+PLACE_LOOK_INSTRUCTIONS_R1 = PLACE_LOOK_INSTRUCTIONS.replace(
+    _POINT_RULES, "When another attempt is needed, give the corrected head-image pixel on the actual supporting "
+    "surface and the desired long_side. For a drawer or side-opening cavity, point at the floor inside it.")
 
 PLACE_LOOK_SCHEMA = {
     "type": "object", "additionalProperties": False,

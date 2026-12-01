@@ -90,6 +90,7 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
                               "priming_attempts", "priming_successes"))
 
             conn.send(("ready", info["render_count"], priming(info), current_egl_uuid()))
+            previous_student_label = False
             while True:
                 command, action = conn.recv()
                 if command == "close":
@@ -100,9 +101,10 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
                     if preset == "all_5_families":
                         if command != "teacher":
                             teacher = env.teacher_query_view(teacher_queries)
+                        if command != "teacher" or previous_student_label:
                             teacher_queries.prime_label(teacher)
                         if use_counterfactual:
-                            alternative = teacher.counterfactual_expert(with_metadata=True, workspace=alternate_queries)
+                            alternative = env.counterfactual_expert(with_metadata=True, workspace=alternate_queries)
                     expert = np.asarray(teacher.expert_action(), np.float32)
                     if preset == "all_5_families":
                         metadata = teacher.imitation_metadata(expert)
@@ -113,11 +115,12 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
                 family = 2 * FAMILIES.index(contract.family) + int(contract.target_rot_rad != 0.)
                 region = int(contract.goal_region_ref is not None) + 2 * int(contract.carried_at_entry)
                 before_time = float(env.d.time)
-                record_choice = command != "ppo" and preset == "all_5_families" and env.kind == "turn"
+                record_choice = command != "ppo" and preset == "all_5_families" and env.kind in ("place", "door", "drawer", "turn")
                 was_locked = record_choice and teacher_queries.locked(env)
                 obs, reward, done, info = env.step(expert if command == "teacher" else action)
                 if record_choice:
                     teacher_queries.remember(env, teacher, was_locked)
+                previous_student_label = command == "label" and not done
                 advanced = float(env.d.time) >= before_time + .0499
                 n_render = info["render_count"]
                 step_kind = info["kind"]
@@ -136,8 +139,8 @@ def _worker(conn, shared, i, n, seed, gpu, directory, preset, horizon, env_optio
                         teacher_queries = TeacherQueryWorkspace()
                         alternate_queries = TeacherQueryWorkspace()
                     else:
-                        teacher_queries.choice = None
-                        teacher_queries.axial = None
+                        teacher_queries.clear_episode()
+                        alternate_queries.clear_episode()
                 _write_obs(row, obs, info)
                 conn.send(("step", float(reward), bool(done), pen, episode, expert, n_render,
                            info["render_count"], advanced, step_kind, priming(info), alternative, reset_seconds,
@@ -405,15 +408,16 @@ def collect(pool, model, count, device, mode, rng=None, teacher_probability=0.0,
 
 
 def mode_phase_weights(mode, phase, dtype):
-    """Each occupied mode gets equal mass, shared equally by its occupied phases."""
+    """Return mean-one rollout weights, balancing modes and their observed phases."""
     n_phase = len(IMITATION_PHASES)
     group = mode * n_phase + phase
     counts = torch.bincount(group, minlength=len(IMITATION_MODES)*n_phase).reshape(-1, n_phase)
-    mass = counts.flatten()[group] * counts.ne(0).sum(-1)[mode]
-    return mass.to(dtype).reciprocal()
+    phases_per_mode = counts.count_nonzero(dim=1)
+    weights = counts.flatten()[group].clamp_min(4).to(dtype).reciprocal() / phases_per_mode[mode]
+    return weights / weights.mean()
 
 
-def imitation_loss(logits, labels, rows, balanced, region=None, mode=None, phase=None):
+def imitation_loss(logits, labels, rows, balanced, region=None, mode=None, phase=None, *, weights=None):
     if not balanced:
         return nn.functional.mse_loss(logits.tanh(), labels)
     pred = logits.tanh()
@@ -422,6 +426,8 @@ def imitation_loss(logits, labels, rows, balanced, region=None, mode=None, phase
         2. * logits[:, 7], (labels[:, 7] + 1.) / 2., reduction="none")
     compliance = (pred[:, 6] - labels[:, 6]).square()
     error = .65 * movement + .3 * width + .05 * compliance
+    if weights is not None:
+        return (error * weights).mean()
     if region is None:  # Legacy smoke training balance.
         c = rows[:, OBS_DIM:]
         close, near = labels[:, 7] < 0., c[:, 10] < .025
@@ -509,6 +515,18 @@ def update(model, optimizer, batch, device, args, coefficient, bc_only=False, *,
     batch = {key: torch.as_tensor(value, device=device) for key, value in batch.items()}
     n = len(batch["rows"])
     all5 = args.preset == "all_5_families"
+    rollout_weights = paired_weights = None
+    if all5 and args.balanced_imitation and "labels" in batch:
+        dtype = batch["labels"].dtype
+        rollout_weights = mode_phase_weights(batch["mode"], batch["phase"], dtype)
+        if "has_alternate" in batch:
+            valid = batch["has_alternate"].nonzero().flatten()
+            if valid.numel():
+                paired_weights = torch.zeros_like(rollout_weights)
+                paired_weights[valid] = mode_phase_weights(
+                    batch["alternate_mode"][valid], batch["alternate_phase"][valid], dtype)
+                # Normalize the conditional paired objective over the full rollout.
+                paired_weights *= n / valid.numel()
     guard_step = all5 and not bc_only and args.target_kl > 0
     if not bc_only:
         batch["adv"] = normalize_advantage(batch["adv"], batch["family"] if all5 else None)
@@ -519,11 +537,10 @@ def update(model, optimizer, batch, device, args, coefficient, bc_only=False, *,
     for _ in range(args.bc_epochs if bc_only else args.epochs):
         for idx in torch.randperm(n, device=device).split(args.minibatch):
             rows = batch["rows"][idx]
-            region = batch["region"][idx] if all5 else None
-            metadata = (region, batch["mode"][idx], batch["phase"][idx]) if all5 else ()
+            weights = rollout_weights[idx] if rollout_weights is not None else None
             logits = model.logits(rows)
             if bc_only:
-                loss = imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation, *metadata)
+                loss = imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation, weights=weights)
             else:
                 dist = model.distribution(logits)
                 lp = dist.log_prob(batch["actions"][idx]).sum(-1)
@@ -540,25 +557,25 @@ def update(model, optimizer, batch, device, args, coefficient, bc_only=False, *,
                 value = nn.functional.smooth_l1_loss(model.value(rows), batch["returns"][idx])
                 loss = policy + .5 * value - .001 * dist.entropy().sum(-1).mean()
                 if coefficient > 0:
-                    loss = loss + coefficient * imitation_loss(logits, batch["labels"][idx], rows, args.balanced_imitation, *metadata)
+                    loss = loss + coefficient * imitation_loss(logits, batch["labels"][idx], rows,
+                                                               args.balanced_imitation, weights=weights)
             if "has_alternate" in batch:
                 paired = torch.nonzero(batch["has_alternate"][idx]).flatten()
                 if paired.numel():
+                    pair_idx = idx[paired]
                     different_rows = rows[paired].clone()
-                    obs_views(different_rows)["goal"][:] = batch["alternate_goal"][idx[paired]]
+                    obs_views(different_rows)["goal"][:] = batch["alternate_goal"][pair_idx]
                     other = model.logits(different_rows)
-                    other_label = batch["alternate_label"][idx[paired]]
+                    other_label = batch["alternate_label"][pair_idx]
                     predicted_change = other.tanh() - logits[paired].tanh()
-                    target_change = other_label - batch["labels"][idx[paired]]
-                    paired_metadata = ()
-                    if all5:
-                        paired_metadata = (region[paired], batch["alternate_mode"][idx[paired]],
-                                           batch["alternate_phase"][idx[paired]])
-                    paired_loss = imitation_loss(other, other_label, different_rows, args.balanced_imitation, *paired_metadata)
-                    if all5 and args.balanced_imitation:
+                    target_change = other_label - batch["labels"][pair_idx]
+                    pair_w = paired_weights[pair_idx] if paired_weights is not None else None
+                    paired_loss = imitation_loss(other, other_label, different_rows, args.balanced_imitation,
+                                                 weights=pair_w)
+                    if pair_w is not None:
                         errors = (predicted_change - target_change).square().mean(-1)
-                        weights = mode_phase_weights(*paired_metadata[1:], errors.dtype)
-                        paired_loss += .5 * (errors * weights).sum() / weights.sum()
+                        paired_loss += .5 * (errors * pair_w).mean()
+                        paired_loss *= paired.numel() / idx.numel()
                     else:
                         paired_loss += .5 * nn.functional.mse_loss(predicted_change, target_change)
                     loss = loss + args.counterfactual_coef * (1. if all5 or bc_only else coefficient) * paired_loss
@@ -618,9 +635,14 @@ def update(model, optimizer, batch, device, args, coefficient, bc_only=False, *,
 
 
 def gpu_used_mib(gpus):
-    out = subprocess.check_output(["nvidia-smi", "-i", ",".join(map(str, gpus)), "--query-gpu=index,memory.used",
+    # NVML renumbers a sole visible device to index 0 even for a physical GPU 1 scope.
+    by_uuid = {uid: gpu for gpu, uid in physical_uuids(gpus).items()}
+    out = subprocess.check_output(["nvidia-smi", "-i", ",".join(by_uuid), "--query-gpu=uuid,memory.used",
                                    "--format=csv,noheader,nounits"], text=True, timeout=10)
-    return {int(i): int(m) for i, m in (line.split(",") for line in out.splitlines())}
+    memory = {by_uuid[uid.strip()]: int(mib) for uid, mib in (line.split(",") for line in out.splitlines())}
+    if set(memory) != set(gpus):
+        raise RuntimeError("Missing memory reading for a requested physical GPU")
+    return memory
 
 
 class MemoryMonitor:
@@ -668,7 +690,11 @@ def read_resume(path, args):
     if (state.get("format") != "gcp_ppo_v1" or state.get("preset") != args.preset
             or not required.issubset(state)):
         raise ValueError("Resume requires a full learner checkpoint from the same preset")
-    if args.steps is not None and args.steps <= state["steps"]:
+    if args.steps == 0:
+        if (state["steps"] > 0 or state["warmup_closed"] or
+                (state["bc_steps"] >= args.bc_steps and state["dagger_steps"] >= args.dagger_steps)):
+            raise ValueError("A warmup-only resume needs remaining BC or DAgger steps before PPO")
+    elif args.steps is not None and args.steps <= state["steps"]:
         raise ValueError("The PPO step limit must exceed the resumed PPO step count")
     return state
 
@@ -721,6 +747,8 @@ def point_statistics(samples):
 
 
 def quantiles(values):
+    if not len(values):
+        return {}
     return {f"p{q:02d}": float(np.percentile(values, q)) for q in (0, 10, 25, 50, 75, 90, 100)}
 
 
@@ -740,7 +768,7 @@ def arguments(argv=None):
     ap.add_argument("--seed", type=int, default=1729)
     ap.add_argument("--horizon", type=int, default=130)
     ap.add_argument("--rollout", type=int, default=3072, help="real visual transitions per PPO update")
-    ap.add_argument("--steps", type=int, help="PPO transition limit; a partial final update is supported")
+    ap.add_argument("--steps", type=int, help="PPO transition limit; zero runs only the configured BC/DAgger warmup")
     ap.add_argument("--minutes", type=float, help="wall budget after boot; complete the current update")
     ap.add_argument("--min-ppo-minutes", type=float, default=0.,
                     help="reserve this much of the timed loop for on-policy batches, including their updates")
@@ -809,7 +837,8 @@ def arguments(argv=None):
     elif args.bc_steps is None:
         args.bc_steps = 3 * args.rollout if args.preset == "smoke_door_drawer" else 0
     if (min(args.workers, args.rollout, args.epochs, args.minibatch, args.horizon) < 1
-            or args.minutes <= 0 or not 0 <= args.min_ppo_minutes <= args.minutes or (args.steps is not None and args.steps <= 0)
+            or args.minutes <= 0 or not 0 <= args.min_ppo_minutes <= args.minutes or (args.steps is not None and args.steps < 0)
+            or (args.steps == 0 and args.bc_steps + args.dagger_steps == 0)
             or min(args.bc_steps, args.dagger_steps, args.archive_minutes, args.teacher_refresh_every, args.target_kl) < 0
             or args.bc_epochs <= 0 or not 0 <= args.imitation_floor <= args.imitation_coef
             or args.lr <= 0 or (args.ppo_lr is not None and args.ppo_lr <= 0)
@@ -921,14 +950,16 @@ def main(argv=None):
             last_refresh, refresh_samples = resume["last_refresh"], resume["teacher_refresh_steps"]
         next_archive = t0 + 60 * args.archive_minutes
         records, recent = [], deque(maxlen=500)
+        consecutive_empty_ppo = 0
         phase_seconds = Counter()
         warmup_closed = bool(resume and resume["warmup_closed"])
         recent_supervised = deque(maxlen=3)
         with (run / "updates.jsonl").open("x", buffering=1) as stream:
-            while ((args.steps is None or samples < args.steps)
-                   and (time.monotonic() - t0 < 60 * args.minutes or not records)):
+            while ((args.steps is None or samples < args.steps or
+                    (args.steps == 0 and (bc_samples < args.bc_steps or dagger_samples < args.dagger_steps)))
+                   and (time.monotonic() - t0 < 60 * args.minutes or (args.steps != 0 and not records))):
                 begin = time.monotonic()
-                if updates and (run / "STOP").exists():
+                if (updates or args.steps == 0) and (run / "STOP").exists():
                     stop_reason = "requested_stop_after_update"
                     break
                 physics_before = pool.physics_steps.sum()
@@ -938,7 +969,7 @@ def main(argv=None):
                 # actual PPO cycles, excluding BC, DAgger and teacher refreshes.
                 supervised_time = sum(phase_seconds.values()) - phase_seconds["ppo"]
                 recent_cycle = max(recent_supervised, default=0.)
-                supervised_allowed = (not args.min_ppo_minutes or
+                supervised_allowed = (args.steps == 0 or not args.min_ppo_minutes or
                     supervised_time + max(30., recent_cycle) < 60 * (args.minutes - args.min_ppo_minutes))
                 warmup_closed |= (not supervised_allowed or
                                   (bc_samples >= args.bc_steps and dagger_samples >= args.dagger_steps))
@@ -1064,16 +1095,20 @@ def main(argv=None):
                 print(json.dumps(record), flush=True)
                 if not supervised:
                     records.append(record)
+                    consecutive_empty_ppo = consecutive_empty_ppo + 1 if model.update_stats["gradient_steps"] == 0 else 0
+                    if args.preset == "all_5_families" and consecutive_empty_ppo >= 5:
+                        stop_reason = "five_consecutive_ppo_updates_without_gradient_step"
+                        break
         measured = records[1:] if len(records) > 1 else records
         elapsed = sum(r["loop_seconds"] for r in measured)
         cycle_elapsed = sum(r["cycle_seconds_including_checkpoint_io"] for r in measured)
         timed_transitions = sum(r["steps"] for r in measured)
         step_count = sum(r["real_20hz_steps"] for r in measured)
-        if not step_count:
+        if not step_count and args.steps != 0:
             raise RuntimeError("No dual-rendered transitions advanced the simulator by 50 ms")
-        rate = step_count / elapsed
+        rate = step_count / elapsed if measured else None
         window = min(10, len(measured))
-        windows = [measured[i:i+window] for i in range(len(measured)-window+1)]
+        windows = [measured[i:i+window] for i in range(len(measured)-window+1)] if measured else []
         physical_rolling = [sum(r["real_20hz_steps"] for r in group) /
                             sum(r["cycle_seconds_including_checkpoint_io"] for r in group) for group in windows]
         transition_rolling = [sum(r["steps"] for r in group) /
@@ -1088,18 +1123,20 @@ def main(argv=None):
                   "priming_at_boot": dict(zip(("physics_steps", "dual_renders", "sum_worker_seconds",
                                              "attempts", "successes"),boot_priming.tolist())),
                   "timed_priming": dict(zip(("physics_steps", "dual_renders", "sum_worker_seconds",
-                                            "attempts", "successes"),np.sum([r["prefix_delta"] for r in measured],axis=0).tolist())),
+                                            "attempts", "successes"),sum((np.asarray(r["prefix_delta"]) for r in measured),
+                                                                         np.zeros_like(boot_priming)).tolist())),
                   "timed_dual_renders_in_resets_including_priming": sum(r["dual_renders_in_resets"] for r in measured),
                   "timed_layout_rebuilds_after_initial_boot": sum(r["layout_rebuilds"] for r in measured),
                   "timed_resets": sum(r["episode_count"] for r in measured),
                   "timed_sum_worker_reset_s_including_priming": sum(r["sum_worker_reset_seconds"] for r in measured),
                   "ppo_updates": updates, "timed_updates": len(measured), "timed_steps": sum(r["steps"] for r in measured),
                   "timed_real_20hz_steps": step_count, "measured_steps_per_s": rate,
-                  "ppo_transitions_per_wall_s": timed_transitions / cycle_elapsed,
+                  "ppo_transitions_per_wall_s": timed_transitions / cycle_elapsed if measured else None,
                   "timed_full_cycles_physical_sps_quantiles": quantiles([
                       r["real_20hz_steps"] / r["cycle_seconds_including_checkpoint_io"] for r in measured]),
                   "rolling_full_cycles": {"window_updates": window, "windows": len(windows),
-                      "real_20hz_sps_quantiles": quantiles(physical_rolling), "last_real_20hz_sps": physical_rolling[-1],
+                      "real_20hz_sps_quantiles": quantiles(physical_rolling),
+                      "last_real_20hz_sps": physical_rolling[-1] if measured else None,
                       "ppo_transitions_sps_quantiles": quantiles(transition_rolling)},
                   "per_update_steps_per_s": [r["real_20hz_steps"] / r["loop_seconds"] for r in measured],
                   "boot_seconds": boot_seconds, "loop_wall_seconds": time.monotonic() - t0,
@@ -1128,6 +1165,12 @@ def main(argv=None):
     report["worker_teardown_seconds"] = teardown
     report["whole_run_wall_seconds_including_boot_and_teardown"] = end - start
     report["whole_run_real_20hz_steps_per_s_including_boot_and_teardown"] = float(pool.physics_steps.sum()) / (end-start)
+    if args.steps == 0:
+        report["warmup_complete"] = (bc_samples == args.bc_steps and dagger_samples == args.dagger_steps)
+        report["wall_budgets"] = report["conservative_wall_budgets_at_rolling_p10"] = {}
+        write_json(run / "training.json", report)
+        print(f"Finished {bc_samples} BC and {dagger_samples} DAgger steps, with zero PPO updates", flush=True)
+        return
     report["wall_budgets"] = {label: budget(timed_transitions / cycle_elapsed, step_count / timed_transitions,
                                     hours*3600, args.rollout, boot_seconds+teardown) for label, hours in
                              (("smoke_2h",2),("all5_36h",36),("all5_48h",48))}

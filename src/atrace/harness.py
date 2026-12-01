@@ -38,9 +38,10 @@ from .perception import (FREE, OCC, UNKNOWN, ObjectModel, SceneMap, estimate_tab
                          hull_surface_samples, mask_points, project_mask, voxel_down)
 from scipy.spatial import cKDTree
 from .program import (EFFECT_INSTRUCTIONS, EFFECT_SCHEMA, IMG, PLACE_LOOK_INSTRUCTIONS, PLACE_LOOK_SCHEMA,
+                      PLACE_LOOK_INSTRUCTIONS_R1,
                       PLACE_LOOK_INSTRUCTIONS_UNIFIED, PLACE_POSE_INSTRUCTIONS, PLACE_POSE_INSTRUCTIONS_UNIFIED,
-                      PLACE_POSE_SCHEMA, PLACE_POSE_SCHEMA_UNIFIED,
-                      PROGRAM_INSTRUCTIONS, PROGRAM_SCHEMA,
+                      PLACE_POSE_SCHEMA, PLACE_POSE_SCHEMA_UNIFIED, PLACE_POSE_INSTRUCTIONS_R1, PLACE_POSE_SCHEMA_R1,
+                      PROGRAM_INSTRUCTIONS, PROGRAM_SCHEMA, R1_PART_GROUNDING,
                       REPAIR_INSTRUCTIONS, REPAIR_SCHEMA, VERIFY_INSTRUCTIONS, VERIFY_SCHEMA, ProgramError,
                       merge_compiles, validate_program)
 from .sim_iface import HEAD_CAMERA, WRIST_CAMERA
@@ -95,7 +96,7 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         #             (contact.py); System 1 judges the result.
         #   "lrl":    v2, with the learned contact layer of LRL_PLAN.md (lrl.py): each part named in lrl_parts takes
         #             the place of v2's code for its step; with no part it is v2.
-        assert placement in ("ladder", "v1", "v2", "unified", "lrl", "ucs"), placement
+        assert placement in ("ladder", "v1", "v2", "unified", "lrl", "ucs", "ucs_r1", "portal", "v3_trace"), placement
         assert in_release in (None, "drop", "place"), in_release
         self.placement = placement
         self.lrl_setup(placement, lrl_parts, lrl_weights)
@@ -181,6 +182,8 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
             # ... nor any depth point inside its box in the hand frame (its model can fall short of it)
             S = self.checker.attached.pts_site
             Rs, ps = self.rb.eef_pose()
+            if self.ucs_r1:
+                self.ucs_store.update_held(Rs, ps)
             fr.meta["held_box"] = (Rs.copy(), ps.copy(), S.min(0) - 0.01, S.max(0) + 0.01)
         return fr
 
@@ -889,7 +892,20 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         """A lost object lets the fingers close well past the settled width they held (the finger target sits
         inside contact). Debounced: two consecutive control steps; a grip that merely settles (the object
         seating between the pads) moves a few millimetres and must not count - a false drop opens the hand."""
-        low = robot.finger_opening() < max(0.002, (self.held_width or 0.0) - 0.006)
+        if self.placement == "portal":
+            from .portal_contact import check_grip
+            stop = check_grip(self)
+            if stop:
+                raise StageFailure(stop)
+            return False
+        gap = robot.finger_opening()
+        if self.ucs_r1 and self.held_width is not None:
+            self._r1_gap_floor = min(self._r1_gap_floor, gap)
+            if gap - self._r1_gap_floor >= 0.006:
+                rise = gap - self._r1_gap_floor
+                self._r1_gap_floor = gap
+                raise StageFailure("gap_rise", gap_mm=round(1000 * gap, 1), rise_mm=round(1000 * rise, 1))
+        low = gap < max(0.002, (self.held_width or 0.0) - 0.006)
         self._drop_hits = (getattr(self, "_drop_hits", 0) + 1) if low else 0
         return self._drop_hits >= 2
 
@@ -939,6 +955,8 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
 
     def call_program(self, head, wrist):
         content = self.task_parts() + self.head_and_wrist_content(head, wrist)
+        if self.ucs_r1:
+            content.append(text_part(R1_PART_GROUNDING))
         return self.astra.submit("program", PROGRAM_INSTRUCTIONS, content, PROGRAM_SCHEMA)
 
     def call_program_extra(self, head, wrist, n):
@@ -959,6 +977,8 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                    text_part("Ledger (completed / attempted stages with local measurements): " + self.ledger_text()),
                    text_part("Failure report: " + json.dumps(report, default=_jsonable)[:5000])]
         content += self.head_and_wrist_content(head, wrist)
+        if self.ucs_r1:
+            content.append(text_part(R1_PART_GROUNDING))
         t = time.time()
         data, rec = self.astra.call("repair", REPAIR_INSTRUCTIONS, content, REPAIR_SCHEMA, effort="high")
         self._tick("model_wait", t)
@@ -1241,6 +1261,9 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                 oid = self.id_map.get(st.get("reference"))
                 if oid is not None:
                     out.add(oid)
+        if self.ucs_r1:
+            from .ucs_r1_placement import fixture_hollow_oids
+            return fixture_hollow_oids(self, out)
         return out
 
     def refresh_object(self, model, frames, prompts):
@@ -1338,12 +1361,16 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         if self.held is not None and self.held != obj.oid:
             self.park_held()
         for attempt in range(3):
+            r1_aim = None
             try:
                 if self.held is None or self.held != obj.oid:
                     want = self.lookahead_grasp(obj, dest, st, place_pt) \
                         if self.placement == "unified" and self.motion != "cp5" and attempt == 0 else None
-                    self.grasp_object(obj, st, result, want=want)
-                self.place_object(obj, dest, st, place_pt, result)
+                    if self.ucs_r1:
+                        r1_aim = self._v2_pose(obj, dest, st, st.get("release") or "place", [], place_pt,
+                                               before_grasp=True)
+                    self.grasp_object(obj, st, result, want=want, entry=(r1_aim or {}).get("entry"))
+                self.place_object(obj, dest, st, place_pt, result, r1_aim=r1_aim)
                 return result
             except StageFailure as f:
                 if f.reason != "dropped_in_transit" or attempt == 2:
@@ -1391,7 +1418,7 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
     # narrower and 3 of 7 when more than 10 mm wider
     CLOSE_WINDOW = (-0.006, 0.010)
 
-    def grasp_object(self, obj, st, result, want=None):
+    def grasp_object(self, obj, st, result, want=None, entry=None):
         """Grasp the object (top-down first, from the side when no top-down grasp fits or has an arm posture);
         want: a grasp planned earlier to take (a regrasp at a staging spot), see plan_grasp."""
         failed = []            # (point, radius): contact regions that failed, so the next attempt differs there
@@ -1418,8 +1445,11 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                 self.rebuild_map(self.frames[-8:])
             # a wanted grasp from above needs only the top-down family (no side generation)
             fam = "top" if want is None or float(np.asarray(want[0])[2, 2]) < -0.8 else "all"
-            plans = self.plan_grasp(obj, failed, families=fam, want=want)
-            if not plans and want is None and self.motion != "cp5":
+            side_entry = self.ucs_r1 and entry not in (None, "from_above", "any")
+            plans = self.plan_grasp(obj, failed, families="side", level_first=True) if side_entry else []
+            if not plans:
+                plans = self.plan_grasp(obj, failed, families=fam, want=want)
+            if not plans and want is None and self.motion != "cp5" and not side_entry:
                 # no top-down grasp fits or has a posture (an object near the base, a handle on the side): any
                 # other approach direction on the same model (CONTACT_STAGE_PLAN 4.5)
                 plans = self.plan_grasp(obj, failed, families="side")
@@ -1518,6 +1548,10 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                                              up_site=Rs.T @ np.array([0.0, 0.0, 1.0]))
             self.log("payload", object=obj.name, **pinfo)
             self.held, self.held_width = obj.oid, opening
+            if self.ucs_r1:
+                self._r1_gap_floor = opening
+                self.ucs_store.register_seen(obj.oid, obj.name, local @ Rs.T + ps)
+                self.ucs_store.on_grasp(obj.oid, Rs, ps)
             obj.held = True
             self.scene.clear_label(obj.oid)
             lift_to = ps + np.array([0, 0, 0.10])
@@ -1587,6 +1621,11 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                 "hand_fits": d.get("hand_fit")}
 
     def _release_attachment(self, obj, dropped=False):
+        if self.ucs_r1 and obj.oid in self.ucs_store.entities:
+            self.ucs_store.update_held(*self.rb.eef_pose())
+            entity = self.ucs_store.entities[obj.oid]
+            entity.T_hand_to_obj = None
+            entity.status = "lost" if dropped else "released_unverified"
         self.checker.attached = None
         self.held = None
         obj.held = False
@@ -1840,7 +1879,10 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         return f["palm"][0] >= 0.006 and f["finger"][0] >= 0.0015 and f["arm"][0] >= 0.01
 
     # ---------------------------------------------------------------- place
-    def place_object(self, obj, dest, st, place_pt, result, region_override=None):
+    def place_object(self, obj, dest, st, place_pt, result, region_override=None, r1_aim=None):
+        if self.ucs_r1:
+            from .ucs_r1 import place_object
+            return place_object(self, obj, dest, st, place_pt, result, r1_aim)
         if self.placement in ("v2", "lrl", "ucs") and region_override is None:
             return self.place_object_v2(obj, dest, st, place_pt, result)
         if self.placement == "unified" and region_override is None:
@@ -2082,12 +2124,17 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                       + (json.dumps(notes, default=_jsonable)[:3000] if notes else "none")),
             text_part(f"IMAGE 1 (head camera, {IMG}x{IMG}):"), image_part(head.rgb)]
         t = time.time()
-        instr = PLACE_POSE_INSTRUCTIONS_UNIFIED if self.placement == "unified" else PLACE_POSE_INSTRUCTIONS
+        instr, schema = PLACE_POSE_INSTRUCTIONS, PLACE_POSE_SCHEMA
+        if self.ucs_r1:
+            instr, schema = PLACE_POSE_INSTRUCTIONS_R1, PLACE_POSE_SCHEMA_R1
+        elif self.placement == "unified":
+            instr, schema = PLACE_POSE_INSTRUCTIONS_UNIFIED, PLACE_POSE_SCHEMA_UNIFIED
         try:
-            data, rec = self.astra.call("place_pose", instr, content,
-                                        PLACE_POSE_SCHEMA_UNIFIED if self.placement == "unified" else PLACE_POSE_SCHEMA)
+            data, rec = self.astra.call("place_pose", instr, content, schema)
         except AstraError as e:
             self._tick("model_wait", t)
+            if self.ucs_r1:
+                raise StageFailure("place_pose_unavailable", detail=str(e)) from e
             xy = np.asarray(place_pt[:2] if place_pt is not None else dest.footprint_center(), float)
             self.log("v2_pose_error", error=repr(e), fallback_xy=xy)
             return {"xy": xy, "long_side": "any", "pixel": None}
@@ -2106,7 +2153,7 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         viewing direction."""
         H, W = fr.depth.shape
         x, y = int(np.clip(x, 0, W - 1)), int(np.clip(y, 0, H - 1))
-        if self.placement == "unified":
+        if self.placement in ("unified", "ucs_r1"):
             # the surface under the pixel is where the object's centre should rest (System 1 is told so); the rest
             # poses are searched around it. "in" on a vertical face (a container's front panel): the interior support
             # behind it instead
@@ -2144,7 +2191,7 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                 z = 0.5 * (tops[-1] + tops[-2])
         p = at(z)
         out = {"xy": p[:2].copy(), "z_top": float(z), "long_side": long_side, "pixel": [x, y]}
-        if rel == "in" and len(dest.points) and self.placement != "unified":
+        if rel == "in" and len(dest.points) and self.placement not in ("unified", "ucs_r1"):
             # (unified: no snap; the rest poses come from all observed geometry around the pointed spot)
             reg = container_region(dest)
             comp, lo_xy, cell, gxy = reg["compartments"], reg["lo_xy"], reg["cell"], reg["grid_xy"]
@@ -2347,7 +2394,10 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         self.save_img("v2_look_head", head.rgb)
         self.save_img("v2_look_wrist", wrist.rgb)
         refreshed = relocalized
-        if not relocalized:
+        if self.ucs_r1:
+            from .ucs_r1 import update_released_pose
+            refreshed = update_released_pose(self, obj, (head, wrist))
+        elif not relocalized:
             fit = self.relocalize(obj, [wrist, head])
             refreshed = fit is not None or self.refresh_object(
                 obj, [wrist, head], list(dict.fromkeys([obj.category, obj.name] + list(obj.prompts or []))))
@@ -2359,9 +2409,10 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                       + (json.dumps(notes, default=_jsonable)[:3000] if notes else "none"))]
         content += self.head_and_wrist_content(head, wrist)
         t = time.time()
+        look_prompt = {"unified": PLACE_LOOK_INSTRUCTIONS_UNIFIED, "ucs_r1": PLACE_LOOK_INSTRUCTIONS_R1}
         try:
-            data, rec = self.astra.call("place_look", PLACE_LOOK_INSTRUCTIONS_UNIFIED if self.placement == "unified"
-                                        else PLACE_LOOK_INSTRUCTIONS, content, PLACE_LOOK_SCHEMA)
+            data, rec = self.astra.call("place_look", look_prompt.get(self.placement, PLACE_LOOK_INSTRUCTIONS),
+                                        content, PLACE_LOOK_SCHEMA)
         except AstraError as e:
             self._tick("model_wait", t)
             self.log("v2_look_error", error=repr(e))
@@ -3412,6 +3463,7 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         part = self.obj(st["object"])
         parent = self.objects.get(part.part_of) if part.part_of else None
         motion = st.get("motion") or "rotate"
+        named_part = part
         if motion in ("push", "pull"):
             # a part of a part (a handle on a drawer, on a door) moves with it: the body that slides or swings is
             # the outermost moving part, and its state is measured against the fixture it is mounted in
@@ -3419,6 +3471,16 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                     and len(parent.points) >= 20:
                 self.log("actuate_part_promoted", named=part.name, moving=parent.name)
                 part, parent = parent, self.objects[parent.part_of]
+        if self.ucs_r1:
+            self._r1_pull_handle = None
+            if motion == "pull":
+                if part is not named_part:
+                    self._r1_pull_handle = named_part
+                else:
+                    handles = [m for m in self.objects.values() if m.part_of == part.oid
+                               and "handle" in " ".join([m.name, m.category, *m.prompts]).lower()]
+                    if len(handles) == 1:
+                        self._r1_pull_handle = handles[0]
         direction = st.get("turn_direction")
         result = {"stage": st["id"], "op": "actuate", "object": part.name, "motion": motion,
                   "goal": st.get("goal"), "attempts": []}
@@ -3426,6 +3488,8 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
             return self._actuate(st, part, parent, motion, direction, result)
         finally:
             self.checker.free_near = None
+            if self.ucs_r1:
+                self._r1_pull_handle = None
 
     def _actuate(self, st, part, parent, motion, direction, result):
         if motion in ("push", "pull"):
@@ -3631,14 +3695,21 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
             if self.elapsed() > self.max_wall_s:
                 result["attempts"].append({"status": "wall_clock_limit"})
                 break
-            hyps = self._face_hypotheses(part, parent)
+            grip_part = (self._r1_pull_handle or part) if self.ucs_r1 else part
+            hyps = self._face_hypotheses(grip_part, parent)
             self._note_faces(faces, hyps, motion)
             use = usable(hyps)
             if use and not any(self._same_face(use[0], l_) for l_ in looked):
                 looked.append(use[0])
+                q_before_look = self.rb.q()[:7].copy() if self.ucs_r1 else None
                 fr = self._look_at_face(part, parent, use[0])
                 if fr is not None:
-                    hyps = self._face_hypotheses(part, parent)          # refit with the new view
+                    if self.ucs_r1:
+                        q = self.rb.q()[:7]
+                        lim = self.rm.limits[:7]
+                        if np.minimum(q - lim[:, 0], lim[:, 1] - q).min() < UCS_HARNESS_CFG["limit_slack_rad"]:
+                            self.go_configs([q_before_look], None, finger=self._finger(), tag="r1_leave_look")
+                    hyps = self._face_hypotheses(grip_part, parent)      # refit with the new view
                     self._note_faces(faces, hyps, motion)
                     use = usable(hyps)
                     if front_pt is None and use:
@@ -3664,6 +3735,8 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                                   "lift": round(f["lift"], 3), "why_not": f["why_not"]} for f in hyps])
             before = part.points.copy()
             contents = self._contents_of(part)
+            if self.ucs_r1 and grip_part is not part and all(m is not grip_part for m in contents):
+                contents = [*contents, grip_part]
             end_ok = self._closing_end_check(part, mf, remaining, fixture_pt) if want == "closed" else None
             # how far the hand has to push for the part to close (its measured offset, plus the end-stop margin)
             expected = remaining + self.CLOSE_PAST if (want == "closed" and remaining is not None) else None
@@ -3703,6 +3776,9 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
             fl = None if fixture_pt is None else float((fixture_pt - mf["p0"]) @ np.asarray(mf["n"], float))
             state = self._observe_after_stroke(part, mf, motion, stroke, before, front_before=fb, fixture_level=fl,
                                                contents=contents)
+            if self.ucs_r1 and grip_part is not part:
+                # Re-seat at the observed handle after a partial swing, which also moves sideways.
+                self.refresh_object(grip_part, self.frames[-2:], [grip_part.category, grip_part.name])
             shift = float(state.get("face_shift_m") or 0.0) * (1.0 if motion == "push" else -1.0)
             hand_ax = max(0.0, float(np.asarray(stroke["disp"]) @ (-np.asarray(mf["n"]) if motion == "push"
                                                                     else np.asarray(mf["n"]))))
@@ -3739,7 +3815,14 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                 fixture_pt = mf["p0"] + np.asarray(mf["n"]) * float(state["face_m"])
             verdict = self._linear_verdict(want, state, stroke)
             eff = None
-            if verdict == "unmeasured" and has_effect:
+            stopped = stroke["stop"] in ("stalled", "force_limit", "endstop")
+            if self.ucs_r1 and want and verdict == "done" and not stopped:
+                verdict = "again"
+            if self.ucs_r1 and want and state.get("closed") is None:
+                from .ucs_r1_contact import articulation_look
+                eff = articulation_look(self, part, want, stroke, state)
+                verdict = "done_effect" if eff.get("done") and stopped else "again"
+            elif verdict == "unmeasured" and has_effect:
                 eff = self._effect_after_stroke(st, ref0, stroke["head_after"], motion, stroke["travel"])
                 if eff.get("confirmed"):
                     verdict = "done_effect"
@@ -3887,6 +3970,19 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                         faces.append(dict(f, source="scene"))
         for f in faces:
             f["why_not"] = self._face_implausible(part, f)
+        if self.ucs_r1:
+            # A segment covering the drawer body can put its centroid behind the mounting plane.
+            # The visible surface then supplies the opposite sign of the fitted plane normal.
+            for f in list(faces):
+                if f["why_not"] != "seen_from_behind" or abs(f["n"][2]) > 0.65:
+                    continue
+                n = -np.asarray(f["n"])
+                heights = (part.points - f["p0"]) @ n
+                visible = dict(f, n=n, protrusion=float(np.percentile(heights, 98)),
+                               lift=float(np.percentile(heights, 3)), source="visible_face")
+                visible["why_not"] = self._face_implausible(part, visible)
+                if visible["why_not"] is None and not any(self._same_face(visible, g) for g in faces):
+                    faces.append(visible)
         return faces
 
     def _face_implausible(self, part, f):
@@ -4799,8 +4895,15 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
         self.save_img("head0", head.rgb)
         self.build_scene(head)
         self.frames = [head, wrist]
+        if self.placement == "v3_trace":
+            from .v3_trace import run_v3_trace
+            return run_v3_trace(self, head, wrist)
         self.integrate([head, wrist])
         self._tick("perceive0", t)
+        if self.placement == "portal":
+            from .portal import run_portal
+            self.rb.sensorless = True
+            return run_portal(self, head, wrist)
         fut = self.call_program(head, wrist)
         extra = self.call_program_extra(head, wrist, self.compiles - 1)
         t_call = time.time()
@@ -4875,6 +4978,9 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
                     self.retreat_home()
         else:
             self.retreat_home()
+        if self.ucs_r1 and self.held is not None:
+            self.log("ended_holding_object", object=self.objects[self.held].name)
+            return "ended_holding_object"
         self.finished = True
         return "finished"
 
@@ -4957,6 +5063,8 @@ class Harness(ContactMixin, LrlMixin, UCSMixin):
 
     def retreat_home(self):
         """Lift the hand to a clear height above the workspace (end pose for verification)."""
+        if self.ucs_r1 and self.held is not None:
+            return
         Rs, ps = self.rb.eef_pose()
         target = np.array([ps[0], ps[1], max(ps[2], self.table_z + 0.30)])
         q = self.rm.solve_ik(Rs, target, self.rb.q()[:7], n_random=6)

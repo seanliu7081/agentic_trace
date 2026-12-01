@@ -100,6 +100,7 @@ class StepGuard:
 
     def __init__(self, h, snap, req, timed, ladder, zone, cfg=GUARD):
         self.rm, self.exact, self.zone, self.cfg = h.rm, snap.exact, zone, cfg
+        self.arm_exact = getattr(snap, "upstream_exact", self.exact)
         b = req.bodies
         self.c, self.r, self.g = b.centers, b.radii, b.groups
         self.names = [GROUPS[i] for i in np.unique(self.g)]
@@ -108,9 +109,11 @@ class StepGuard:
         self.tz = snap.table_z
         self.guard, self.plane = ladder["guard"], ladder["guard_plane"]
         self.ends = (timed.p[0], timed.p[-1])
-        lim = self.rm.limits[:7]
-        self.lo, self.hi = lim[:, 0] + cfg["joint_margin"], lim[:, 1] - cfg["joint_margin"]
-        # clearance of every group at both ends of the certified path: near an end, only "do not get closer"
+        self.lim = self.rm.limits[:7]
+        q_plan, q_init = timed.q[0][:7], h.rb.q()[:7]
+        self.j0 = min(float(np.minimum(q - self.lim[:, 0], self.lim[:, 1] - q).min())
+                      for q in (q_plan, q_init))
+        # Endpoint clearances used for the certificate's local relaxations.
         self.at_ends = [self._clear(R, p, q) for R, p, q in ((timed.R[0], timed.p[0], timed.q[0]),
                                                             (timed.R[-1], timed.p[-1], timed.q[-1]))]
 
@@ -126,22 +129,30 @@ class StepGuard:
         zs = x[:, 2] - self.tz - self.r
         out = {n: (cs[self.g == GROUPS.index(n)].min(), zs[self.g == GROUPS.index(n)].min()) for n in self.names}
         W = self.rm.points_world(self.rm.full_q(np.asarray(q, float)[None, :7]), groups=[0])[0]
-        out["arm"] = ((self._exact(W) - self.pr).min(), (W[:, 2] - self.tz - 0.5 * self.pr).min())
+        out["arm"] = ((self.arm_exact(W, (), False) - self.pr).min(), (W[:, 2] - self.tz - 0.5 * self.pr).min())
         return out
 
     def check(self, q):
         """None when the measured configuration is clear, else {group, clearance, need} of the first violation."""
         q = np.asarray(q, float)[:7]
-        if np.any(q < self.lo) or np.any(q > self.hi):
-            return {"group": "joint_limit", "clearance": float(np.minimum(q - self.lo, self.hi - q).min()), "need": 0.0}
         Rs, ps = self.rm.site_pose(self.rm.full_q(q[None]))
-        cur = self._clear(Rs[0], ps[0], q)
         near = [np.linalg.norm(ps[0] - e) < self.zone for e in self.ends]
+        jgap = float(np.minimum(q - self.lim[:, 0], self.lim[:, 1] - q).min())
+        jneed = self.cfg["joint_margin"]
+        if near[0]:
+            jneed = min(jneed, max(0.001, self.j0 - 0.001))
+        if jgap < jneed:
+            return {"group": "joint_limit", "clearance": float(jgap - jneed), "need": 0.0}
+        cur = self._clear(Rs[0], ps[0], q)
         for n, (cs, zs) in cur.items():
             for val, need, j in ((cs, self.guard[n], 0), (zs, self.plane[n], 1)):
-                for end, at in zip(near, self.at_ends):
-                    if end:
-                        need = min(need, at[n][j] - 0.001)
+                if near[0]:
+                    need = min(need, self.at_ends[0][n][j] - 0.001)
+                if near[1]:
+                    if n == "arm":
+                        need = (self.guard[n], self.plane[n])[j]
+                    else:
+                        need = min(need, self.at_ends[1][n][j] - 0.001)
                 if val < need:
                     return {"group": n if j == 0 else "plane_" + n, "clearance": float(val), "need": float(need)}
         return None

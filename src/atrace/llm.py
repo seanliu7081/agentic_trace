@@ -141,7 +141,7 @@ class AstraClient:
         return out
 
     # --------------------------------------------------------------------- call
-    def call(self, kind, instructions, content, schema, effort=None):
+    def call(self, kind, instructions, content, schema, effort=None, *, history=()):
         with self._lock:
             n = len(self.calls) + 1
             if n > self.max_calls:
@@ -151,11 +151,13 @@ class AstraClient:
         tag = f"{n:02d}_{kind}"
         payload = {"model": self.model, "service_tier": "default", "store": False, "stream": True,
                    "instructions": instructions,
-                   "input": [{"role": "user", "content": content}],
+                   "input": [*history, {"role": "user", "content": content}],
                    "text": {"format": {"type": "json_schema", "name": kind, "strict": True, "schema": schema}},
                    "reasoning": {"effort": effort or self.effort}}
+        if kind == "foundation_vision_harness_V3_contract":
+            payload["include"] = ["reasoning.encrypted_content"]
         (self.log_dir / f"{tag}.request.json").write_text(json.dumps(
-            {**payload, "input": [{"role": "user", "content": self._strip_images(content, tag)}]}, indent=1))
+            {**payload, "input": [*history, {"role": "user", "content": self._strip_images(content, tag)}]}, indent=1))
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         attempt = 0
         while True:

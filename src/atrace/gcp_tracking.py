@@ -555,11 +555,14 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
         joint = not getattr(self, "legacy", True) and self.axis.any()
         if not getattr(self, "legacy", True) and not self.axis.any():
             if carrying:
+                self.free_grip_lost = False
                 self.free_release_ticks = None
                 self.release_floor_height = None
-            elif self.center_in_grip is not None and np.linalg.norm(self.translation) > .040:
-                self.free_release_ticks = 0
-                self.release_floor_height = None
+            elif self.center_in_grip is not None:
+                self.free_grip_lost = True
+                if np.linalg.norm(self.translation) > .040:
+                    self.free_release_ticks = 0
+                    self.release_floor_height = None
         if joint:
             # Keep the wrist/angle pair from first optical pad support while
             # the encoder is settling. Only a subsequently confirmed grasp can
@@ -615,6 +618,16 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
             R0, p0 = manifold
             if self.hinge:
                 angle = mat_to_rotvec(rotation @ R0.T) @ self.axis
+                ray = p0 - self.origin
+                radial = ray - self.axis * (ray @ self.axis)
+                if np.linalg.norm(radial) > .10:
+                    # A long door handle can roll against both pads while
+                    # the TCP follows its arc. Wrist orientation alone then
+                    # disagrees with the observed contact displacement.
+                    ray_now = np.asarray(position) - self.origin
+                    radial_now = ray_now - self.axis * (ray_now @ self.axis)
+                    angle = np.arctan2(self.axis @ np.cross(radial, radial_now),
+                                       radial @ radial_now)
                 expected = self.origin + rotvec_to_mat(angle * self.axis) @ (p0 - self.origin)
             else:
                 expected = p0
@@ -624,6 +637,12 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
                 self.record_grip(False, rotation, position)
                 self.grip_slipped = True
                 return None
+            if self.hinge and np.linalg.norm(radial) > .10:
+                previous_ray = self.grip_p0 - self.origin
+                previous_radial = previous_ray - self.axis * (previous_ray @ self.axis)
+                delta = np.arctan2(self.axis @ np.cross(previous_radial, radial_now),
+                                   previous_radial @ radial_now)
+                return float(self.grip_val0 + delta)
         if self.hinge:
             return self.carried_angle(rotation)
         if self.axis.any() and getattr(self, "grip_p0", None) is not None:
@@ -724,16 +743,62 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
         local = [self._free_foreground(cloud, expected, i, view, rng)
                  for i, (cloud, view) in enumerate(zip(clouds, camera_views))]
         self._register_free(local, camera_views, grasp_prediction is not None, rng)
+        just_lost = getattr(self, "free_grip_lost", False)
+        self.free_grip_lost = False
+        if self.center_in_grip is None and (just_lost or (not self.visible and len(self.observed) < 6)):
+            self._find_fallen_surface(expected, clouds, camera_views, rng)
 
-    def _free_foreground(self, cloud, expected, i, views, rng):
+    def _find_fallen_surface(self, expected, clouds, camera_views, rng):
+        """Seed local registration down the last measured footprint after loss."""
+        from .gcp_release import _fit_reference
+        bottom = expected[:, 2].min()
+        scene = self.background.data
+        near = np.all((scene[:, :2] >= expected[:, :2].min(axis=0) - .065) &
+                      (scene[:, :2] <= expected[:, :2].max(axis=0) + .065), axis=1)
+        lower = scene[near & (scene[:, 2] < bottom - .015), 2]
+        floor = float(np.quantile(lower, .05)) if len(lower) >= 12 else self.support_z
+        if floor is None or floor > bottom - .015:
+            return
+        drops = np.arange(0., bottom - floor + .012, .008)
+        local = [self._free_foreground(cloud, expected, i, view, rng, floor=floor)
+                 for i, (cloud, view) in enumerate(zip(clouds, camera_views))]
+        # Score vertical translations against the measured handoff/held patch.
+        # A wide crop alone cannot seed a fit across a gap in depth returns.
+        scores = np.zeros(len(drops))
+        count = 0
+        for ref, live in zip(self.reference_surfaces, local):
+            if len(live) < 8 or len(ref.points) < 8:
+                continue
+            patch = ref.points[::max(1, len(ref.points) // 96)] @ self.rotation.T
+            candidates = np.broadcast_to(patch + self.center0 + self.translation,
+                                         (len(drops), *patch.shape)).copy()
+            candidates[:, :, 2] -= drops[:, None]
+            distances = cKDTree(live).query(candidates, distance_upper_bound=.012)[0]
+            scores += np.maximum(0., 1. - distances / .012).sum(axis=1)
+            count += len(patch)
+        best = np.argmax(scores)
+        if drops[best] < .016 or scores[best] - scores[0] < max(5., .15 * count):
+            return
+        previous = self.translation.copy(), self.observed, self.visible
+        self.visible = False
+        self.translation[2] -= drops[best]
+        _fit_reference(self, local, camera_views)
+        if self.visible:
+            self.previous_depth_patches = ()
+        else:
+            self.translation, self.observed, self.visible = previous
+
+    def _free_foreground(self, cloud, expected, i, views, rng, floor=None):
         pad = .050
-        local = cloud[np.all((cloud >= expected.min(axis=0) - pad) &
-                             (cloud <= expected.max(axis=0) + pad), axis=1)]
+        lo = expected.min(axis=0) - pad
+        if floor is not None:
+            lo[2] = floor + .0045
+        local = cloud[np.all((cloud >= lo) & (cloud <= expected.max(axis=0) + pad), axis=1)]
         plane = self.support_planes[i]
         # A plane below the handoff can be a shelf above the destination.
         # The fixed background still removes that shelf after transport.
         released = getattr(self, "free_release_ticks", None)
-        if released is None or released < 4:
+        if floor is None and (released is None or released < 4):
             if plane is not None:
                 local = local[_above_plane(local, plane) > .005]
             elif self.support_z is not None:
@@ -747,7 +812,7 @@ class ReferenceDepthTracker(_LegacyDepthTracker):
             local = local[keep]
         if len(local):
             local = local[self.camera_background[i].query(local)[0] > .0045]
-        if released is not None and released >= 4 and plane is not None:
+        if floor is None and released is not None and released >= 4 and plane is not None:
             above = local[_above_plane(local, plane) > .005]
             if len(above) >= 12:
                 local = above

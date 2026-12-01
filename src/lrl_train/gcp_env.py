@@ -24,7 +24,7 @@ from atrace.gcp_tracking import ReferenceDepthTracker
 from atrace.geometry import frame_from_axes, mat_to_rotvec, rotvec_to_mat
 from . import scenes, ucs_scenes
 from .fast_sim import FastSimRobot
-from .gcp_teacher import GripRollout
+from .gcp_teacher import GripRollout, lever_contact_action
 from .gcp_turn_mpc import RotaryMPC
 from .render import Cameras, HEAD, WRIST, backproject
 from .sim import StageSim
@@ -893,23 +893,28 @@ class GCPEnv:
             pixels = interior_count = resolved_count = 0
             for view in self.cameras.render(data=self.scratch):
                 mask = (view.body >= 0) & self.body_target[np.maximum(0, view.body)]
-                points, _ = backproject(view, mask=mask)
+                points, pixel_rc = backproject(view, mask=mask)
                 if not len(points):
                     continue
                 pixels += len(points)
+                # Segmented pixels can have missing or out-of-range depth.
+                # Build the normal stencil from the pixels actually backprojected.
+                rows, cols = pixel_rc.T
+                measured = np.zeros_like(mask)
+                measured[rows, cols] = True
                 field = np.zeros((*mask.shape, 3))
-                field[mask] = points
+                field[rows, cols] = points
                 # Estimate a surface normal only if both difference stencils
                 # remain on the measured part. The tracker also admits
                 # silhouettes that pass its pixel-scale and depth tests.
-                valid = binary_erosion(mask)[1:-1, 1:-1]
+                valid = binary_erosion(measured)[1:-1, 1:-1]
                 dx = (field[1:-1, 2:] - field[1:-1, :-2])[valid]
                 dy = (field[2:, 1:-1] - field[:-2, 1:-1])[valid]
                 n = np.cross(dx, dy)
                 n /= np.maximum(1e-12, np.linalg.norm(n, axis=1, keepdims=True))
                 normals = np.zeros_like(field)
                 normals[1:-1, 1:-1][valid] = n
-                normals = normals[mask]
+                normals = normals[rows, cols]
                 screw = np.cross(self.axis, points - self.anchor)
                 threshold = max(.008, .30*np.linalg.norm(screw, axis=1).max())
                 interior_count += np.count_nonzero(np.abs(np.sum(normals*screw, axis=1)) > threshold)
@@ -1254,6 +1259,15 @@ class GCPEnv:
                     separation_m=float(np.linalg.norm(self.p_contact()-self.fast_rb.eef_pose()[1])))
         return facts
 
+    def _set_observer_geometry(self):
+        # Measured sweep of the handoff template about the contract axis.
+        # Long panel handles and prismatic guides retain the whole pad margin.
+        t = self.tracker
+        self.grip_observer.compact_rotary = (t.hinge and len(t.model) >= 3 and
+                                            np.quantile(np.linalg.norm(t._arm, axis=1), .95) < .035)
+        self.grip_observer.free_reference = (not t.axis.any() and not self.contract.carried_at_entry
+                                            and self.contract.want_held_end > 0)
+
     def _clouds(self, initialize=False):
         views = self.cameras.render()
         self.render_count += 1
@@ -1313,6 +1327,8 @@ class GCPEnv:
             carried = self.contract.carried_at_entry and (not legacy or self.entry_ok)
             pad_z = self.jaw_geometry["pad_z"]
             self.grip_observer = GripStateObserver(pad_z,self.jaw_geometry["pad_y"],carried,legacy=legacy)
+            if not legacy:
+                self._set_observer_geometry()
             self.grip_site0_world = p+R[:,2]*np.mean(pad_z) if carried else self.hint_world.copy()
         site = self.tracker.transform(self.grip_site0_world)
         # A smooth knob can be seen between the pads even when depth cannot
@@ -1326,6 +1342,9 @@ class GCPEnv:
             # finger frame. An oblique camera may lose a pad edge during closure.
             reference_eef = ((self.tracker._model_at([self.tracker.progress_value])[0]-p) @ R
                              if site_visible else np.empty((0, 3)))
+        elif (not legacy and getattr(self.grip_observer, "free_reference", False) and
+              site_visible and not self.grip_observer.held):
+            reference_eef = (self.tracker._free_surface()-p) @ R
         encoder_hold = self.grip_observer.update(self.requested_width, self.fast_rb.finger_opening(),
                                                  R.T @ (site-p), site_visible, observed_eef=observed_eef,
                                                  reference_eef=reference_eef)
@@ -1685,9 +1704,12 @@ class GCPEnv:
         self.slip_injected = self.slip_lost = self.regrasped = self.before_slip_held = False
         self.grasp_latched = self.facts["firm"]
         self.last_secure_grasp = -1000
-        self.slip_at_deg = (15. if training and abs(self.contract.target_rot_rad)>.9 and not self.surface_push
-                            and slip_at_deg is None and self.selector.random() < (
-                            .30 if self.smoke_sampling is None else self.smoke_sampling[2]) else slip_at_deg)
+        slip_threshold = .55 if self.preset == "all_5_families" else .9
+        slip_probability = (.22 if self.preset == "all_5_families" else
+                            .30 if self.smoke_sampling is None else self.smoke_sampling[2])
+        self.slip_at_deg = (15. if training and abs(self.contract.target_rot_rad) > slip_threshold
+                            and not self.surface_push and slip_at_deg is None
+                            and self.selector.random() < slip_probability else slip_at_deg)
         self.max_pen_m = max(self.scan_penetration(),self.entry_payload_pen)
         self.progress_error = self._target_distance()
         self.center_potential = self._centered_state()[0] if self.reward_mode=="centered" else 0.
@@ -1725,7 +1747,7 @@ class GCPEnv:
         categories = set()
         self._priming = True
         try:
-            if abs(self.contract.target_rot_rad) > (.5 if self.preset=="smoke_door_drawer" else .9) and not self.surface_push:
+            if abs(self.contract.target_rot_rad) > (.5 if self.preset=="smoke_door_drawer" else .55) and not self.surface_push:
                 self.slip_at_deg = 15. if self.selector.random()<.5 else None
             full = max(self.progress_error,.015)
             for _ in range(min(105,self.horizon-15)):
@@ -1863,6 +1885,10 @@ class GCPEnv:
             if recovered_now:
                 reward += .5
                 counts["recovery_bonuses"] += 1
+        if not self.evaluation and self.preset == "all_5_families" and self.kind == "place" and self.entry_ok:
+            # Staged snapshots can be taken on student steps with no live
+            # teacher. Save only an anchor physically reached by this rollout.
+            self.teacher_place_release = self._supported_place_release(self.teacher_place_release)
         self._observe()
         done = self.steps>=self.horizon or not self.entry_ok
         if done:
@@ -1899,6 +1925,35 @@ class GCPEnv:
         elif (fits or surrounded) and aligned and across <= tolerance:
             self.teacher_grip_seated = True
         return 0. if self.teacher_grip_seated else .08
+
+    def _confirmed_teacher_grip(self, previous):
+        """Reconcile teacher-only latches against the executed mechanism state."""
+        point = self.p_contact()
+        rotation, tcp = self.fast_rb.eef_pose()
+        swing = self.kind == "door" and self._mechanism_pull()
+        target = point
+        tolerance = .012
+        if swing:
+            pose = rotvec_to_mat(self.axis * self.progress()[1]) @ self.contact_R
+            target = point + .003 * pose[:, 2]
+            tolerance = .015
+        across, along, depth = np.abs(rotation.T @ (target - tcp))
+        seated = (previous.teacher_grip_seated and across <= tolerance + .004
+                  and along <= tolerance + .008 and depth <= tolerance + .004)
+        acquired = previous.teacher_contact_acquired
+        if swing:
+            touch = self.facts["left_target"] or self.facts["right_target"]
+            if self.facts["firm"] or (touch and self.command_width < .025):
+                acquired = True
+            elif not touch and np.linalg.norm(tcp-point) > .017:
+                acquired = False
+        pending = previous.teacher_release_pending
+        if pending:
+            linear, angular = self.progress()
+            error = self.contract.target_rot_rad - angular if self.hinge else self.contract.target_trans_m - linear
+            limit = self.contract.rot_tolerance if self.hinge else self.contract.trans_tolerance
+            pending = abs(error) <= .8*limit
+        return bool(seated), bool(acquired), bool(pending), previous.teacher_release_width if pending else 0.
 
     def teacher_query_view(self, workspace=None):
         """Branch demonstration latches and planner scratch without copying the scene."""
@@ -2041,6 +2096,11 @@ class GCPEnv:
             # Cancel any lead left in the compliant position integrator once
             # the one-sided requested lift has been attained.
             action[:3] = np.clip(R.T@(target-self.core.p_des)/.008,-1.,1.)
+        if self.preset == "all_5_families" and self.kind == "turn":
+            if np.linalg.norm(np.cross(self.axis, h - self.anchor)) >= .035:
+                return lever_contact_action(self, action, R, h, angular, DT)
+            self._brake_teacher_rotation(action, R, p, h, angular, centered_turn=True)
+            return action
         if self.hinge:
             self._brake_teacher_rotation(action,R,p,h,angular)
             if self.preset != "smoke_door_drawer":
@@ -2143,22 +2203,28 @@ class GCPEnv:
         turn = rotation.T @ mat_to_rotvec(pose @ rotation.T) / np.deg2rad(4.5)
         return np.clip(np.r_[translation, turn, 1., width/.04-1.], -1., 1.).astype(np.float32)
 
+    def _supported_place_release(self, previous):
+        """Record a supported placement from real pose/contact, even on a student step."""
+        target_ref = self.Rref.T @ (self.target_pos() - self.reference)
+        horizontal = np.linalg.norm(self.contract._region_offset(target_ref)[:2])
+        on_floor = self._on_target_support()
+        if previous is not None:
+            return None if not on_floor and horizontal > .030 else previous
+        upright = self.d.xmat[self.bid].reshape(3, 3)[2, 2] > np.cos(.29)
+        if on_floor and horizontal <= self.contract.trans_tolerance and upright:
+            return self.fast_rb.eef_pose()[1].copy(), self.fast_rb.finger_opening(), self.steps
+        return None
+
     def _place_teacher_action(self, R, p):
         """Carry to supported contact, open at rest, then clear the object."""
         goal = self.reference + self.Rref @ self.contract.goal_region_ref
         delta = goal - self.target_pos()
-        horizontal = np.linalg.norm(delta[:2])
-        on_floor = self._on_target_support()
+        self.teacher_place_release = self._supported_place_release(self.teacher_place_release)
         vertical = self.d.xmat[self.bid].reshape(3, 3)[:, 2]
         # Keep the payload level throughout transport so its high side does
         # not catch the ceiling while the pads advance into the opening.
         level = self.teacher_place_release is None
         correction = rotvec_to_mat(np.cross(vertical, UP)) if level else IDENTITY
-        upright = vertical[2] > np.cos(.29)
-        if self.teacher_place_release is None and on_floor and horizontal < .016 and upright:
-            # Latch the measured release TCP and supported grasp width. Later
-            # slips or estimates outside the region must not reclose the hand.
-            self.teacher_place_release = (p.copy(), self.fast_rb.finger_opening(), self.steps)
         if self.teacher_place_release is None:
             # Follow the same collision-certified payload corridor used at
             # entry. Project onto its nearest segment and advance without
@@ -2404,7 +2470,7 @@ class GCPEnv:
         if self.teacher_load is not None:
             action[:] = self.turn_rollout.drive(self, self.fast_rb, self.core, self.teacher_load)
 
-    def _brake_teacher_rotation(self,action,R,p,contact,angle):
+    def _brake_teacher_rotation(self,action,R,p,contact,angle, *, centered_turn=False):
         """Damp angular motion near the requested goal before opening the pads."""
         c = self.contract
         error = c.target_rot_rad-angle
@@ -2416,7 +2482,7 @@ class GCPEnv:
         # translational leverage. Servo the wrist by measured angular error
         # while keeping the pinch centred, including the contact settling time.
         arm = np.linalg.norm(np.cross(self.axis, contact - self.anchor))
-        if self.preset != "smoke_door_drawer" and arm < .5*self.fast_rb.finger_opening() + .008:
+        if centered_turn or (self.preset != "smoke_door_drawer" and arm < .5*self.fast_rb.finger_opening() + .008):
             if self.teacher_release_pending:
                 action[7] = 1.
                 action[3:6] = 0.
@@ -2560,6 +2626,8 @@ class GCPEnv:
                     or (not self.tracker.axis.any() and not hasattr(self.tracker, "reference_surfaces"))):
                 self.tracker = ReferenceDepthTracker.from_older_snapshot(self.tracker)
                 self.grip_observer.legacy = False
+            # Reclassify the saved handoff cloud with the current rotary radius.
+            self._set_observer_geometry()
             target = self.contract.target_entity
             self.part = next((p for p in self.ss.parts if p.body == target), None)
             if self.ss.parts and self.part is None:

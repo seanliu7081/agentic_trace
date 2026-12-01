@@ -20,6 +20,7 @@ Constants ledger tags (per LRL_PLAN.md Rule 7):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -464,6 +465,7 @@ class WholeStrokeSampler:
         standoff_behind: float = 0.025,
         max_found: int = 3,
         n_random: int = 4,
+        deadline: float | None = None,
     ) -> list[ContactCandidate]:
         """Generate handle-first pinch/push candidates (including 180-deg symmetric twins) verified over full stroke."""
         c = self.cfg
@@ -509,6 +511,8 @@ class WholeStrokeSampler:
                     # Allow cylindrical roll relaxation around bar handles for pull/push on wide arcs/low drawers
                     r_ax = e if (not is_rotary and mode in ("pull_open", "push_close")) else None
                     for st_dist in c["handoff_standoff"]:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return sorted(out, key=lambda candidate: -candidate.score)
                         ver = self.verify_chain(
                             R_cont, p_cont, a, st_dist, f_open, f_stroke, screw, q_ref, n_random=n_random, roll_axis_0=r_ax
                         )
@@ -553,12 +557,16 @@ class WholeStrokeSampler:
         slide_len: float = 0.14,
         lift_clear: float = 0.025,
         max_found: int = 2,
+        handoff_axis: np.ndarray | None = None,
+        use_direction_z: bool = False,
+        standoffs: tuple[float, ...] | None = None,
     ) -> list[ContactCandidate]:
         """Generate whole-corridor-verified insertion candidates for side-opening cavities (t09 microwave)
         and overhang drawers (t03 bottom drawer)."""
         out: list[ContactCandidate] = []
         for d_idx, out_dir in enumerate(open_directions):
-            u_in = -_unit(np.array([out_dir[0], out_dir[1], 0.0]))
+            u_in = -_unit(out_dir if use_direction_z else np.array([out_dir[0], out_dir[1], 0.0]))
+            approach = u_in if handoff_axis is None else _unit(handoff_axis)
             p_entry = np.asarray(p_rest_site, float) - u_in * slide_len + np.array([0.0, 0.0, lift_clear])
             screw = ScrewHypothesis(
                 kind="prismatic",
@@ -568,9 +576,9 @@ class WholeStrokeSampler:
                 sign=1.0,
             )
             for r_idx, R_c in enumerate(R_grasp_candidates):
-                for st_dist in self.cfg["handoff_standoff"]:
+                for st_dist in standoffs or self.cfg["handoff_standoff"]:
                     ver = self.verify_chain(
-                        R_c, p_entry, u_in, st_dist, finger_held, finger_held, screw, q_ref, n_random=4
+                        R_c, p_entry, approach, st_dist, finger_held, finger_held, screw, q_ref, n_random=4
                     )
                     if ver is not None:
                         q0, q_chain, rolls, min_m = ver
@@ -580,10 +588,10 @@ class WholeStrokeSampler:
                                 name=f"insert_d{d_idx}_r{r_idx}",
                                 mode="cavity_insert",
                                 R_handoff=R_c,
-                                p_handoff=p_entry - u_in * st_dist,
+                                p_handoff=p_entry - approach * st_dist,
                                 R_contact=R_c,
                                 p_contact=p_entry,
-                                approach=u_in,
+                                approach=approach,
                                 finger_open=finger_held,
                                 q_handoff=q0,
                                 q_chain=q_chain,

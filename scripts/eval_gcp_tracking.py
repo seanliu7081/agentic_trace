@@ -62,10 +62,16 @@ def replay(job):
                     row["goal_world"] = (env.reference + env.Rref @ env.contract.goal_region_ref).tolist()
                 if kind in FREE:
                     row["geometry"] = [name for name, mask in zip(env.geom_names, env.target_g) if mask]
+                if kind == "turn":
+                    row["actions"], row["phases"] = [], []
                 if env.entry_ok:
                     falling_from = None
                     for tick in range(130):
-                        _, _, done, info = env.step(env.expert_action())
+                        action = env.expert_action()
+                        if kind == "turn":
+                            row["actions"].append(action.tolist())
+                            row["phases"].append(env.imitation_metadata(action)[1])
+                        _, _, done, info = env.step(action)
                         assert done == (tick == 129)
                         if env.free:
                             gt = env.target_pos()
@@ -156,6 +162,26 @@ def main():
                          ("flat_plate", [r for r in rows if r["kind"] == "planar_push"
                                         and "ucs_payload_plate" in r["geometry"]])):
         report["subsets"][name] = stats(subset)
+    if "turn" in args.kinds:
+        changes = {"all": [], "consecutive_grasp_loaded": []}
+        for row in rows:
+            if row["kind"] != "turn" or not row["entry"]:
+                continue
+            phases = np.asarray(row["phases"])
+            delta = np.abs(np.diff(row["actions"], axis=0))
+            changes["all"].extend(delta)
+            loaded = phases == "grasp_loaded"
+            changes["consecutive_grasp_loaded"].extend(delta[loaded[:-1] & loaded[1:]])
+        report["turn_action_changes"] = {}
+        for name, frames in changes.items():
+            delta = np.asarray(frames)
+            metrics = {"adjacent_pairs": len(delta)}
+            for group, axes in (("translation", slice(0, 3)), ("rotation", slice(3, 6)),
+                                ("alpha", 6), ("gripper", 7)):
+                if len(delta):
+                    peak = delta[:, axes].reshape(len(delta), -1).max(axis=1)
+                    metrics[group] = dict(zip(("p50", "p95", "max"), np.quantile(peak, [.5, .95, 1.])))
+            report["turn_action_changes"][name] = metrics
     report["passes_frame_error_limits"] = (
         report["sources_unchanged"] and all(v["passes_frame_error_limits"] for v in report["families"].values()))
     report["passes_completion_limits"] = all(v["passes_completion_limit"] for v in report["families"].values())

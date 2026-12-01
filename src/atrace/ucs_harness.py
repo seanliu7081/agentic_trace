@@ -28,6 +28,7 @@ from .body import hand_spheres, payload_spheres
 from .guard import StepGuard
 from .levels import LADDER
 from .sim_iface import HEAD_CAMERA
+from .ucs_r1_contact import approach_mechanism, linear_stroke, measured_finger, reach_mechanism, run_mechanism, set_opening
 from .ucs import (
     ObjectPermanenceStore,
     ScrewHypothesis,
@@ -195,9 +196,10 @@ class UCSMixin:
     """Methods mixed into `Harness` for `--placement ucs`."""
 
     def ucs_setup(self, placement: str, ucs_bundle: dict | None = None):
-        self.ucs = placement == "ucs"
+        self.ucs_r1 = placement == "ucs_r1"
+        self.ucs = placement in ("ucs", "ucs_r1")
         self.ucs_store = ObjectPermanenceStore()
-        self.ucs_bundle = ucs_bundle if self.ucs else None
+        self.ucs_bundle = ucs_bundle if placement == "ucs" else None
 
     def _ucs_act_fn(self):
         if self.ucs_bundle and self.ucs_bundle.get("actor") is not None:
@@ -253,14 +255,23 @@ class UCSMixin:
                 hp = hp + n * 0.006
                 stand = 0.002
 
-        col_fn = self._ucs_scene_col_fn(part, parent, allowed, own)
+        if self.ucs_r1:
+            from .ucs_r1_placement import ArmStrokeCheck
+            col_fn = ArmStrokeCheck(self)
+            if ucs_mode != "push_close":
+                hp = hp - n * min(.008, .4 * hw)
+        else:
+            col_fn = self._ucs_scene_col_fn(part, parent, allowed, own)
         sampler = WholeStrokeSampler(self.rm, collision_fn=col_fn)
         q_seed = getattr(self, "q_home", self.rb.q()[:7])
 
-        max_f = 6 if ucs_mode == "knob_turn" else 4
+        max_f = 8 if self.ucs_r1 else (6 if ucs_mode == "knob_turn" else 4)
+        deadline = time.monotonic() + 5. if self.ucs_r1 else None
         # Try 3 offsets along handle long axis (center, +2.5cm, -2.5cm)
         cands = []
         for off in (0.0, 0.025, -0.025):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             pt = hp + ha * off
             if any(np.linalg.norm(pt - fp) < 0.012 for fp in failed_pts):
                 continue
@@ -274,7 +285,8 @@ class UCSMixin:
                 q_ref=q_seed,
                 standoff_behind=stand,
                 max_found=max_f,
-                n_random=10,
+                n_random=5 if self.ucs_r1 else 10,
+                **({"deadline": deadline} if self.ucs_r1 else {}),
             )
             cands.extend(found)
             if len(cands) >= max_f:
@@ -301,6 +313,16 @@ class UCSMixin:
                     screw=screw,
                     min_limit_margin_rad=0.12,
                 ))
+        if self.ucs_r1 and cands:
+            # A low horizontal bar needs wrist pitch to clear the table. Keep different pitches rather
+            # than filling the TRACE request with symmetric wrists and repeated pad margins at one pitch.
+            def rank(c):
+                L, _, radii = self._hand_local(c.finger_open)
+                measured = (L @ c.R_contact.T)[:, 2] - .5 * radii
+                clearance = min(c.p_contact[2], c.p_handoff[2]) + measured.min() - self.table_z
+                travel = np.linalg.norm(c.q_handoff - self.rb.q()[:7])
+                return (clearance < .001, -min(clearance, .015) + .002 * travel, -c.score)
+            cands.sort(key=rank)
         return cands
 
     # -------------------------------------------------------------------------------- linear actuation (push / pull)
@@ -324,19 +346,29 @@ class UCSMixin:
             else UCS_HARNESS_CFG["open_span_m"]
         )
 
-        cands = self._ucs_sample_part_candidates(ucs_mode, part, parent, mf, span, allowed, own, failed + mem["tried_pts"])
+        grip_part = part
+        if self.ucs_r1 and motion == "pull":
+            grip_part = getattr(self, "_r1_pull_handle", None) or part
+            allowed = tuple(dict.fromkeys((*allowed, grip_part.oid)))
+        sample_span = min(span, 0.14) if self.ucs_r1 else span
+        cands = self._ucs_sample_part_candidates(ucs_mode, grip_part, part if grip_part is not part else parent,
+                                                  mf, sample_span, allowed, own, failed + mem["tried_pts"])
         if not cands:
             result["attempts"].append({"status": "no_ucs_candidate", "face_n": np.round(n, 3).tolist()})
             return "no_plan"
 
         cand = cands[0]
         mem["entered"] += 1
-        mem["tried_pts"].append(cand.p_contact.copy())
+        if not self.ucs_r1:
+            mem["tried_pts"].append(cand.p_contact.copy())
 
         is_push = ucs_mode == "push_close"
         f_trans = 0.0 if is_push else cand.finger_open
         if is_push:
             self.ex.gripper(1.0, max_steps=20)
+        elif self.ucs_r1:
+            set_opening(self, 2.0 * (cand.finger_open + manip.PAD_OFFSET))
+            f_trans = measured_finger(self)
         else:
             self.ex.gripper_to(2.0 * (cand.finger_open + manip.PAD_OFFSET))
 
@@ -352,23 +384,26 @@ class UCSMixin:
             for c_alt in cands[1:]
         ]
         with self._lrl_free(own):
-            end = self.reach(
-                cand.R_contact,
-                cand.p_contact,
-                q_touch,
-                cand.approach,
-                part.oid,
-                None,
-                "ucs_to_part",
-                1.0 if is_push else 0.0,
-                f_trans,
-                cand.q_handoff,
-                alts=alts,
-                standoff=(0.0, 0.14),
-            )
+            if self.ucs_r1 and self.motion != "cp5":
+                end = reach_mechanism(self, cands, grip_part, allowed, fix_pts, 1.0 if is_push else 0.0, f_trans)
+            else:
+                end = self.reach(
+                    cand.R_contact,
+                    cand.p_contact,
+                    q_touch,
+                    cand.approach,
+                    part.oid,
+                    None,
+                    "ucs_to_part",
+                    1.0 if is_push else 0.0,
+                    f_trans,
+                    cand.q_handoff,
+                    alts=alts,
+                    standoff=(0.0, 0.14),
+                )
         if end is None:
             dist_short = float(np.linalg.norm(self.rb.eef_pose()[1] - cand.p_contact))
-            if dist_short > 0.085:
+            if self.ucs_r1 or dist_short > 0.085:
                 failed.append(cand.p_contact)
                 result["attempts"].append({"status": "transit_failed", "pose": cand.name, "why": (self.last_move or {}).get("why")})
                 return None
@@ -384,16 +419,20 @@ class UCSMixin:
 
         # Cover the final centimeters from TRACE's standoff to cand_p_actual with Harness's model-inverse feedforward
         # (`move_line`, <1mm lag) so tilted low-bar grasps land squarely around the bar instead of 1.3cm short!
-        if is_push:
+        if self.ucs_r1:
+            precontact_wrench = np.hstack(self.rb.wrench())
+            approach_mechanism(self, cand_R_actual, cand_p_actual + (cand_a_actual * 0.008 if is_push else 0), is_push)
+        if is_push and not self.ucs_r1:
             def _touch_g(robot, F, F0, k):
                 return "contact" if np.linalg.norm(F - F0) > 8.0 and k > 2 else None
             self.move_line(cand_R_actual, cand_p_actual + cand_a_actual * 0.008, grip=1.0, speed=0.05,
                            guard=self._guard("contact", _touch_g), finger=0.0)
-        else:
-            def _early_g(robot, F, F0, k):
-                return "early_contact" if np.linalg.norm(F - F0) > 12.0 and k > 2 else None
-            self.move_line(cand_R_actual, cand_p_actual, grip=0.0, speed=0.05,
-                           guard=self._guard("early_contact", _early_g), finger=cand.finger_open)
+        elif not is_push:
+            if not self.ucs_r1:
+                def _early_g(robot, F, F0, k):
+                    return "early_contact" if np.linalg.norm(F - F0) > 12.0 and k > 2 else None
+                self.move_line(cand_R_actual, cand_p_actual, grip=0.0, speed=0.05,
+                               guard=self._guard("early_contact", _early_g), finger=cand.finger_open)
             opening = self.ex.gripper(1.0, max_steps=22)
             if opening < 0.002:
                 # Closed on empty air: fast <2s local backoff & try next candidate without S1 call!
@@ -404,6 +443,13 @@ class UCSMixin:
                 result["attempts"].append({"status": "missed_part", "pose": cand.name, "opening": round(float(opening), 4)})
                 return None
 
+        if self.ucs_r1:
+            stroke = linear_stroke(self, cand, cand_R_actual, cand_p_actual, mf, ucs_mode, span, allowed, own,
+                                   part, result, precontact_wrench)
+            if stroke["stop"] == "missed_part":
+                failed.append(cand_p_actual)
+                return None
+            return stroke
         w_free = np.hstack(self.rb.wrench())
         R_start, p_start = self.rb.eef_pose()
         way_in = 0.0
@@ -558,7 +604,10 @@ class UCSMixin:
             cand = cands[0]
             mem["entered"] += 1
             width = 2.0 * (cand.finger_open + manip.PAD_OFFSET)
-            self.ex.gripper_to(width)
+            if self.ucs_r1:
+                set_opening(self, width)
+            else:
+                self.ex.gripper_to(width)
             q_touch = cand.q_chain[min(3, len(cand.q_chain) - 1)]
             alts_k = [
                 {
@@ -571,11 +620,14 @@ class UCSMixin:
                 for c_alt in cands[1:]
             ]
             with self._lrl_free(own):
-                end = self.reach(
-                    cand.R_contact, cand.p_contact, q_touch, cand.approach,
-                    part.oid, None, "ucs_to_knob", 0.0, cand.finger_open, cand.q_handoff,
-                    alts=alts_k, standoff=(0.0, 0.12),
-                )
+                if self.ucs_r1 and self.motion != "cp5":
+                    end = reach_mechanism(self, cands, part, allowed, fix_pts, 0., measured_finger(self))
+                else:
+                    end = self.reach(
+                        cand.R_contact, cand.p_contact, q_touch, cand.approach,
+                        part.oid, None, "ucs_to_knob", 0.0, cand.finger_open, cand.q_handoff,
+                        alts=alts_k, standoff=(0.0, 0.12),
+                    )
             if end is None:
                 failed.append(cand.p_contact)
                 result["attempts"].append({"status": "transit_failed", "why": (self.last_move or {}).get("why")})
@@ -586,10 +638,13 @@ class UCSMixin:
             cand_a_actual = cand_R_actual[:, 2]
             w_free = np.hstack(self.rb.wrench())
 
-            def _early_k(robot, F, F0, k):
-                return "early_contact" if np.linalg.norm(F - F0) > 12.0 and k > 2 else None
-            self.move_line(cand_R_actual, cand_p_actual, grip=0.0, speed=0.05,
-                           guard=self._guard("early_contact", _early_k), finger=cand.finger_open)
+            if self.ucs_r1:
+                approach_mechanism(self, cand_R_actual, cand_p_actual, is_push=False)
+            else:
+                def _early_k(robot, F, F0, k):
+                    return "early_contact" if np.linalg.norm(F - F0) > 12.0 and k > 2 else None
+                self.move_line(cand_R_actual, cand_p_actual, grip=0.0, speed=0.05,
+                               guard=self._guard("early_contact", _early_k), finger=cand.finger_open)
             opening_k = self.ex.gripper(1.0, max_steps=22)
             if opening_k < 0.002:
                 self.ex.gripper_to(width)
@@ -616,23 +671,27 @@ class UCSMixin:
                         approach_axis=cand_a_actual,
                         way_in_m=way_in if s_idx == 0 else 0.0,
                     )
-                    skill = UCSExecSkill(self.rm.limits[:7])
-                    obs = skill.start(self.rb, goal, tare_wrench=w_free, max_steps=65)
-                    while skill.stop is None:
-                        obs = skill.step(act_fn(obs))
+                    if self.ucs_r1:
+                        with self._lrl_free(own):
+                            run = run_mechanism(self, goal, w_free, guard=self._lrl_guard(allowed), max_steps=65)
+                        turned_deg = round(float(np.rad2deg(run["rotation_rad"])), 1)
+                        att = {"status": "turn", "sign": sgn, "achieved_deg": turned_deg,
+                               "stop": run["stop"], "gap_mm": run["gap_mm"], "force_n": run["force_n"]}
+                    else:
+                        skill = UCSExecSkill(self.rm.limits[:7])
+                        obs = skill.start(self.rb, goal, tare_wrench=w_free, max_steps=65)
+                        while skill.stop is None:
+                            obs = skill.step(act_fn(obs))
 
-                    turned_deg = round(float(np.rad2deg(skill.rot_accum)), 1)
-                    det_read = self._ucs_detect(skill.trace_rows, "knob_turn", UCS_HARNESS_CFG["turn_span_rad"])
-                    att = {
-                        "status": "turn",
-                        "sign": sgn,
-                        "achieved_deg": turned_deg,
-                        "stop": skill.stop,
-                        "detector": det_read["label"],
-                    }
+                        turned_deg = round(float(np.rad2deg(skill.rot_accum)), 1)
+                        det_read = self._ucs_detect(skill.trace_rows, "knob_turn", UCS_HARNESS_CFG["turn_span_rad"])
+                        att = {"status": "turn", "sign": sgn, "achieved_deg": turned_deg,
+                               "stop": skill.stop, "detector": det_read["label"]}
                     result["attempts"].append(att)
                     self.log("ucs_turn_run", stage=result["stage"], **att)
 
+                    if self.ucs_r1 and att["stop"] == "missed_part":
+                        break
                     moved = {"rotation_deg": turned_deg, "sense": "counterclockwise" if sgn > 0 else "clockwise"}
                     if measure is None:
                         if abs(np.deg2rad(turned_deg)) >= articulate.MIN_FOLLOW:
@@ -655,7 +714,13 @@ class UCSMixin:
                             break
                         # Undo unsuccessful direction before trying opposite sense
                         if abs(np.deg2rad(turned_deg)) > np.deg2rad(5.0):
-                            articulate.twist_about(self, ap, n, -np.deg2rad(turned_deg), settle=6)
+                            if self.ucs_r1:
+                                reverse = ExecGoal("knob_turn", -goal.believed_tangent, -goal.believed_axis, ap,
+                                                   abs(np.deg2rad(turned_deg)), cand_a_actual)
+                                with self._lrl_free(own):
+                                    run_mechanism(self, reverse, w_free, guard=self._lrl_guard(allowed), max_steps=65)
+                            else:
+                                articulate.twist_about(self, ap, n, -np.deg2rad(turned_deg), settle=6)
             finally:
                 LeakyPLAICompliantController.restore_nominal_gains(self.rb)
 

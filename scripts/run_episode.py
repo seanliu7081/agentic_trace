@@ -117,7 +117,7 @@ def main():
                          "for scoring; never for development")
     ap.add_argument("--out", default=None)
     ap.add_argument("--gpu", type=int, default=0)
-    ap.add_argument("--effort", default="medium",
+    ap.add_argument("--effort", default=None,
                     help="reasoning effort: none | minimal | low | medium | high | xhigh | max")
     ap.add_argument("--model", default=None, help="Astra model (default: llm.MODEL, gpt-6-astra)")
     ap.add_argument("--max-calls", type=int, default=8)
@@ -130,14 +130,16 @@ def main():
     ap.add_argument("--no-render", action="store_true", help="with --video: record but skip the post-episode videos")
     ap.add_argument("--motion", choices=["trace", "v0", "cp5"], default="trace",
                     help="contact-free segments: TRACE search | TRACE contract with CP-5 seeds only | CP-5 planner")
-    ap.add_argument("--placement", choices=["ladder", "v1", "v2", "unified", "lrl", "ucs"], default="ladder",
+    ap.add_argument("--placement", choices=["ladder", "v1", "v2", "unified", "lrl", "ucs", "ucs_r1", "portal", "v3_trace"], default="ladder",
                     help="putting the held object down: careful planner with the margin ladder | the same planner "
                          "ranking instead of rejecting (tier 3) | no planner: System 1 points, contact ends the "
                          "descent, System 1 judges the result (r1's mechanism) | unified: System 1 points, geometry "
                          "finds the rest pose, the way down carries its expected contact, the gripper opens only when "
                          "it holds (CONTACT_STAGE_PLAN.md) | lrl: v2 with the learned contact layer of LRL_PLAN.md, "
                          "part by part (--lrl-parts) | ucs: Unified Contact Stage (WholeStrokeSampler + Leaky-PLAI + "
-                         "calibrated Outcome Detector)")
+                         "calibrated Outcome Detector) | ucs_r1: whole-stroke placement, compliant contact, "
+                         "proprioceptive stops and visual checkpoints | portal: visually anchored transit, touch, "
+                         "travel and gripper segments | v3_trace: native world-frame batches, RGB-D and TRACE")
     ap.add_argument("--ucs-weights", default=None,
                     help="with --placement ucs: directory containing detector_ucs.pt (and optional ckpt_best.pt); "
                          "defaults to runs/ucs_g1_20261127/g1_exec_run2")
@@ -171,6 +173,14 @@ def main():
                     help="evaluator: stop the episode as a failure when the policy asks for a model call beyond "
                          "this many")
     args = ap.parse_args()
+    if args.placement == "v3_trace":
+        args.model = args.model or "gpt-6.2-astra"
+        args.effort = args.effort or "high"
+        if (args.model, args.effort) != ("gpt-6.2-astra", "high"):
+            ap.error("v3_trace uses --model gpt-6.2-astra --effort high")
+    args.effort = args.effort or "medium"
+    if args.placement in ("portal", "v3_trace") and args.motion != "trace":
+        ap.error(f"{args.placement} requires --motion trace for its free-space transits")
     if (args.suite is None) == (args.episode is None):
         ap.error("give --episode for t00..t09, or --suite (with --init) for a stock LIBERO task")
     if args.stage_truth:
@@ -181,15 +191,23 @@ def main():
             ap.error("--stage-truth reads simulator truth: development tasks (held-out ones with --heldout-eval), "
                      "never t00..t09")
 
-    minor = GPU_MINOR[args.gpu]
+    sys.path.insert(0, str(ROOT / "src"))
     os.environ["MUJOCO_GL"] = "egl"
     os.environ["PYOPENGL_PLATFORM"] = "egl"
-    os.environ["MUJOCO_EGL_DEVICE_ID"] = str(minor)
-    os.environ["CUDA_VISIBLE_DEVICES"] = f"{args.gpu},{minor}" if args.gpu != minor else str(args.gpu)
+    if args.placement in ("portal", "v3_trace"):
+        from lrl_train.gcp_device_scope import apply_episode_scope, scoped_egl_ordinal
+        device = apply_episode_scope(args.gpu)[str(args.gpu)]
+        os.environ.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="0")
+        local_egl = scoped_egl_ordinal(args.gpu)
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(local_egl)
+        print(f"{args.placement} physical GPU {args.gpu} ({device}), local CUDA 0, EGL {local_egl}", flush=True)
+    else:
+        minor = GPU_MINOR[args.gpu]
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(minor)
+        os.environ["CUDA_VISIBLE_DEVICES"] = f"{args.gpu},{minor}" if args.gpu != minor else str(args.gpu)
     os.environ.setdefault("LIBERO_ROOT", str(ROOT / "third_party" / "LIBERO"))
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     sys.path.insert(0, "/workspace/Libero10-Collision")
-    sys.path.insert(0, str(ROOT / "src"))
 
     import numpy as np
     import cv2
@@ -281,6 +299,10 @@ def main():
         episode = load_stock(base, args.suite, args.task, args.init)
     with episode as (env, obs, manifest):
         language = args.instruction or manifest["language"]
+        if args.video and args.placement == "v3_trace":
+            # A model-only episode (measure/blocked/time cap) still has a real reset frame.
+            frames.append(np.concatenate([cv2.resize(obs[key][::-1], (320, 320)) for key in
+                                          ("agentview_image", "robot0_eye_in_hand_image")], axis=1))
         with (SceneCollisionMonitor(env) if args.suite is None else ContactLog(env)) as monitor:
             if args.video:
                 # evaluator-side recording for the post-episode task / 3D-map videos (never read by the policy)
@@ -305,7 +327,7 @@ def main():
                     rec.on_step(robot, ob)
                 if first_libero_done_step is None and env.check_success():
                     first_libero_done_step = robot.steps
-            robot = SimRobot(env, on_step=on_step)
+            robot = SimRobot(env, on_step=on_step, sync_camera=args.placement == "v3_trace")
             h = Harness(robot, language, out, astra, seg, max_wall_s=args.max_wall,
                         verify=not args.no_verify, prompt_note=args.hint, motion=args.motion,
                         trace_device=args.trace_device, trace_budget_ms=args.trace_budget_ms, compiles=args.compiles,
@@ -347,6 +369,7 @@ def main():
                                           "robot_contacts_over_1mm": col["robot_max_depth"],
                                           "new_object_contacts": col["object_max_depth"]}),
         "build": build + (f"+safety_{args.safety}" if args.safety != "default" else ""),
+        **({"frozen_snapshot": ROOT.name} if args.placement == "v3_trace" and ROOT.parent.name == "builds" else {}),
         "motion": args.motion, "placement": args.placement, "safety": args.safety, "safety_cfg": safety_cfg, "lrl": lrl, "in_release": args.in_release,
         "status": status,
         "policy_finished": h.finished,

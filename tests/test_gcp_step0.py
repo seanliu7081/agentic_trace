@@ -72,7 +72,8 @@ def test_contract_balanced_joint_ppo_respects_rollout_kl():
     loss.backward()
     gripper = logits.grad[:, 7]
     assert gripper[family == 0].sum().item() == pytest.approx(-gripper[family == 1].sum().item())
-    assert gripper[family == 1].sum().item() == pytest.approx(gripper[family == 2].sum().item())
+    # This entire mode has only three rows, below the four-row smoothing floor.
+    assert .75 * gripper[family == 1].sum().item() == pytest.approx(gripper[family == 2].sum().item())
 
     model = Agent()
     optimizer = torch.optim.Adam(model.parameters(), lr=2e-5)
@@ -176,9 +177,48 @@ def test_thin_free_wall_can_present_a_biased_visible_face():
         assert sensor.update(0., .008, np.zeros(3), True, observed_eef=points) == (tick == 2)
 
 
+def test_free_template_supplies_opposite_occluded_edge_on_narrow_wall():
+    site = np.zeros(3)
+    patch = np.array([[.0037, -.002, 0.], [.0040, 0., 0.], [.0041, .002, 0.]])
+    for reference, expected in ((patch, False), (np.vstack((patch, -patch)), True)):
+        sensor = GripStateObserver((-.012, .004), .008, free_reference=True)
+        for _ in range(3):
+            held = sensor.update(0., .008, site, True, observed_eef=patch, reference_eef=reference)
+        assert held == expected
+    assert sensor.retains_grip(.007, .008)
+    assert sensor.update(.007, .008, site, False)
+    assert not sensor.retains_grip(.015, .008)
+    assert not sensor.update(.015, .008, site, False)
+
+
+def test_short_rotary_skips_returns_behind_tip_that_support_long_handle():
+    patch = np.array([[-.010, .001, -.019], [.0, .002, -.018], [.010, .003, -.018]])
+    site = np.array([0., 0., -.014])
+    for compact, expected in ((False, True), (True, False)):
+        sensor = GripStateObserver((-.012, .004), .008, compact_rotary=compact)
+        for _ in range(3):
+            held = sensor.update(0., .022, site, True, observed_eef=patch, reference_eef=patch)
+        assert held == expected
+
+
+def test_long_handle_rolls_between_the_pads_on_a_constant_radius():
+    from atrace.geometry import rotvec_to_mat
+    from atrace.gcp_tracking import ReferenceDepthTracker
+    axis = np.array([0., 0., 1.])
+    p0 = np.array([.20, 0., .03])
+    points = np.array([p0+[x,y,0.] for x in (-.01, 0., .01) for y in (-.01, 0., .01)])
+    tracker = ReferenceDepthTracker(points, np.empty((0, 3)), np.zeros(3), axis, True,
+                                    np.random.default_rng(78))
+    tracker.visible = True
+    tracker.record_grip(True, np.eye(3), p0)
+    end = rotvec_to_mat(axis*.23) @ p0
+    assert tracker.carried_joint(np.eye(3), end) == pytest.approx(.23)
+    assert tracker.carried_joint(np.eye(3), 1.15*end) is None
+
+
 def test_recessed_handle_end_can_be_confirmed_from_an_oblique_depth_slice():
     gap = .028
-    sensor = GripStateObserver((-.012, .004), .008)
+    sensor = GripStateObserver((-.012, .004), .008, compact_rotary=True)
     # The handoff camera sees one end of the handle past its grasp site.
     # At closure the pad obscures the back corner of the lever section.
     reference = np.array([[-.014, 0., .010], [.013, .010, .010], [.013, .018, .010]])
@@ -192,7 +232,7 @@ def test_recessed_handle_end_can_be_confirmed_from_an_oblique_depth_slice():
     for tick in range(3):
         assert sensor.update(0., gap, np.zeros(3), True, observed_eef=section,
                              reference_eef=reference) == (tick == 2)
-    outside = GripStateObserver((-.012, .004), .008)
+    outside = GripStateObserver((-.012, .004), .008, compact_rotary=True)
     for _ in range(4):
         assert not outside.update(0., gap, [0., 0., .010], True, observed_eef=section,
                                   reference_eef=reference)
@@ -789,6 +829,27 @@ def test_gap2_free_object_tracking_ignores_exposed_table_hole_and_tracks_flat_pl
     assert np.percentile(errs_mm, 95) < 5.0
 
 
+@pytest.mark.parametrize("held_first", [False, True])
+def test_free_depth_recovers_a_drop_outside_the_predicted_crop(held_first):
+    from atrace.gcp_tracking import ReferenceDepthTracker
+
+    rng = np.random.default_rng(604)
+    xy = rng.uniform([-.028, -.021], [.028, .021], (300, 2))
+    target = np.column_stack((xy, np.full(len(xy), .125)))
+    table = np.column_stack((rng.uniform(-.18, .18, (1500, 2)), np.zeros(1500)))
+    tracker = ReferenceDepthTracker(target, table, np.zeros(3), np.zeros(3), False, rng)
+    if held_first:
+        tracker.record_grip(True, np.eye(3), tracker.center0)
+        tracker.record_grip(False, np.eye(3), tracker.center0)
+    tracker.update(table, rng, free=True)
+    assert not tracker.visible
+    np.testing.assert_array_equal(tracker.translation, np.zeros(3))
+    drop = np.array([0., 0., -.109])
+    tracker.update(np.vstack((table, target + drop)), rng, free=True)
+    assert tracker.visible
+    np.testing.assert_allclose(tracker.translation, drop, atol=.004)
+
+
 def test_gap1_all_5_families_bidirectional_modes_and_diverse_payloads(tmp_path):
     from lrl_train.gcp_env import _layout
     from lrl_train.gcp_env import GCPEnv
@@ -1135,10 +1196,13 @@ def test_all5_staged_restore_rebinds_nonzero_drawer_joint(tmp_path):
             shot["state"].pop(name)
         del shot["state"]["tracker"].legacy
         del shot["state"]["grip_observer"].legacy
+        del shot["state"]["grip_observer"].free_reference
+        del shot["state"]["grip_observer"].compact_rotary
         env.reset(seed=1, kind="pick", staged=False)
         env.restore(shot)
         assert env.progress() == progress and env.part.body == env.contract.target_entity
         assert not env.tracker.legacy and not env.grip_observer.legacy
+        assert not env.grip_observer.free_reference and not env.grip_observer.compact_rotary
         for name, mask in masks.items():
             np.testing.assert_array_equal(getattr(env, name), mask)
         env.step(env.expert_action())

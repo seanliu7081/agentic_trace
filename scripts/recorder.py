@@ -74,12 +74,23 @@ class Recorder:
                 img = cv2.resize(img, (self.size, self.size))
             self._vw[n].write(img[:, :, ::-1])
         R, p = robot.eef_pose()
-        F, _ = robot.wrench()
+        force = None if robot.sensorless else np.round(robot.wrench()[0], 2).tolist()
         q = robot.q()
         rec = {"frame": self.k, "step": int(robot.steps), "t": self._t(), "eef": np.round(p, 4).tolist(),
                "yaw": round(float(np.arctan2(R[1, 0], R[0, 0])), 4), "finger": round(float(robot.finger_opening()), 5),
-               "force": np.round(F, 2).tolist(), "grip": float(getattr(robot, "grip_cmd", 0.0) or 0.0),
+               "force": force, "grip": float(getattr(robot, "grip_cmd", 0.0) or 0.0),
                "q": np.round(q[:9], 4).tolist(), "held": None}
+        if robot.sensorless:
+            # Evaluator-only contact solver readings at this video frame (not a wrist sensor).
+            import mujoco
+            normal, depth = 0., 0.
+            wrench = np.zeros(6)
+            for i, contact in enumerate(robot.d.contact):
+                if robot._robot_geom[contact.geom1] != robot._robot_geom[contact.geom2]:
+                    mujoco.mj_contactForce(robot.m, robot.d, i, wrench)
+                    normal = max(normal, wrench[0])
+                    depth = max(depth, -contact.dist)
+            rec.update(max_robot_contact_normal_n=round(normal, 3), max_robot_penetration_mm=round(1000 * depth, 3))
         h = self.h
         if h is not None and hasattr(h, "checker"):
             try:

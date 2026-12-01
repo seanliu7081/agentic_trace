@@ -102,7 +102,7 @@ class ControllerModel:
         part)."""
         return (np.linalg.solve(A, J @ qdd) + self.kd * v) / self.kp
 
-    def _dls(self, Q, R, P, Qref):
+    def _dls(self, Q, R, P, Qref, lo, hi):
         """One damped least-squares step per row toward (R, P), with null-space attraction to Qref."""
         rm, c = self.rm, self.cfg
         qf = rm.full_q(Q)
@@ -116,7 +116,7 @@ class ControllerModel:
         Jp = np.swapaxes(J, 1, 2) @ np.linalg.inv(J @ np.swapaxes(J, 1, 2) + c["lam"] ** 2 * np.eye(6))
         dq = (Jp @ np.concatenate([ep, er], 1)[..., None])[..., 0]
         dq += ((np.eye(7) - Jp @ J) @ (c["null_gain"] * (Qref - Q))[..., None])[..., 0]
-        return np.clip(Q + dq, self.lo, self.hi)
+        return np.clip(Q + dq, lo, hi)
 
     def rollout(self, q0, R, p, q_ref):
         """Joint configurations the controller reaches along the pose path: DLS warm-started from the previous
@@ -124,16 +124,20 @@ class ControllerModel:
         and refined together. Returns (q (N,7), err_p (N,), err_r (N,))."""
         c, N = self.cfg, len(p)
         keys = np.unique(np.r_[np.arange(0, N, c["stride"]), N - 1])
-        q = np.clip(np.asarray(q0, float)[:7], self.lo, self.hi)[None]
+        q0_7 = np.asarray(q0, float)[:7]
+        lim = self.rm.limits[:7]
+        lo = np.minimum(self.lo, np.maximum(lim[:, 0] + 0.001, q0_7 - 1e-4))
+        hi = np.maximum(self.hi, np.minimum(lim[:, 1] - 0.001, q0_7 + 1e-4))
+        q = np.clip(q0_7, lo, hi)[None]
         Qk = []
         for k in keys:
             for _ in range(c["key_iters"]):
-                q = self._dls(q, R[k:k + 1], p[k:k + 1], q_ref[k:k + 1])
+                q = self._dls(q, R[k:k + 1], p[k:k + 1], q_ref[k:k + 1], lo, hi)
             Qk.append(q[0])
         Qk = np.array(Qk)
         Q = np.stack([np.interp(np.arange(N), keys, Qk[:, j]) for j in range(7)], 1)
         for _ in range(c["iters"]):
-            Q = self._dls(Q, R, p, q_ref)
+            Q = self._dls(Q, R, p, q_ref, lo, hi)
         Rs, ps = self.rm.site_pose(self.rm.full_q(Q))
         return Q, np.linalg.norm(p - ps, axis=1), np.linalg.norm(rot_err(R, Rs), axis=1)
 
@@ -141,12 +145,16 @@ class ControllerModel:
 JOINT_SLACK = 0.10      # rad: an end posture keeps this far from every joint limit when it can (see ik_check)
 
 
-def _zone_need(margin, c, p, zone):
-    """Per-sample required clearance with the "do not get closer" rule within `zone` of either end."""
-    need = np.full(len(c), margin)
-    for end in (0, -1):
-        near = np.linalg.norm(p - p[end], axis=1) < zone
-        need[near] = np.minimum(need[near], c[end] - 0.001)
+def _zone_need(margin, c, p, zone, end_floor=None):
+    """Allow departure from low clearance while enforcing the guard floor near a planned end."""
+    need = np.full(len(c), margin, dtype=float)
+    near0 = np.linalg.norm(p - p[0], axis=1) < zone
+    need[near0] = np.minimum(need[near0], c[0] - 0.001)
+    near1 = np.linalg.norm(p - p[-1], axis=1) < zone
+    need[near1] = np.minimum(need[near1], c[-1] - 0.001)
+    if end_floor is not None:
+        # Applies even when the start and end zones overlap, e.g. on a wrist rotation.
+        need[near1] = np.maximum(need[near1], end_floor)
     return need
 
 
@@ -155,6 +163,9 @@ def make_arm_check(h, margins, zone, finger=0.04, cfg=ARM):
     exact whole-arm clearance (CP-5 arm samples, scene and table) against guard + tube(v_min) + perception."""
     cm, rm, ck = h.cm, h.rm, h.checker
     q0 = h.rb.q()[:7].copy()
+    lim = rm.limits[:7]
+    m_lim = cm.cfg["limit_margin"] + cfg["at_limit"]
+    retreat = np.minimum(q0 - lim[:, 0], lim[:, 1] - q0).min() < m_lim
     arm = rm.points.group == 0
     pr = ck.pr[arm]
     held = (ck.attached.oid,) if ck.attached is not None else ()
@@ -171,12 +182,22 @@ def make_arm_check(h, margins, zone, finger=0.04, cfg=ARM):
         # unseen space is not refused: the arm crosses it slowly (it lowers the slack the retimer sets speed from)
         cu = (ck.point_clearance(W, held, unknown=True) - pr).min(1)
         cpl = (W[..., 2] - tz - 0.5 * pr).min(1)          # CP-5's plane rule: sample spacing counts half
-        gap = np.minimum(Q - cm.lo, cm.hi - Q)
-        lim_gap = gap.min(1)
         unreach = (ep > cfg["err_p"]) | (er > cfg["err_r"])
-        at_lim = lim_gap < cfg["at_limit"]
+        if retreat:
+            raw_gap = np.minimum(Q - lim[:, 0], lim[:, 1] - Q)
+            lim_min = raw_gap.min(1)
+            near_start = np.linalg.norm(p - p[0], axis=1) < zone
+            near_start[-1] = False  # even a path ending inside the start zone needs a safe destination
+            need_lim = np.where(near_start, max(0.002, min(m_lim, float(lim_min[0]) - 0.001)), m_lim)
+            at_lim = lim_min < need_lim
+            gap = raw_gap - need_lim[:, None]
+        else:
+            # Preserve the nominal certificate, including its reported margin and boundary arithmetic.
+            gap = np.minimum(Q - cm.lo, cm.hi - Q)
+            at_lim = gap.min(1) < cfg["at_limit"]
         jump = np.r_[False, np.abs(np.diff(Q, axis=0)).max(1) > cfg["dq_max"]]
-        close = (c < _zone_need(m_arm, c, p, zone)) | (cpl < _zone_need(m_plane, cpl, p, zone))
+        close = ((c < _zone_need(m_arm, c, p, zone, end_floor=margins["guard"]["arm"]))
+                 | (cpl < _zone_need(m_plane, cpl, p, zone, end_floor=margins["guard_plane"]["arm"])))
         bad = unreach | at_lim | jump | close
         slack = np.minimum(np.minimum(c, cu) - margins["guard"]["arm"] - margins["perception"],
                            cpl - margins["guard_plane"]["arm"])

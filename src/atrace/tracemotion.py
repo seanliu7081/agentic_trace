@@ -58,6 +58,12 @@ class TraceMotion:
         return self._svc
 
     # ------------------------------------------------------------------------------------------- one segment
+    def _snapshot(self, tag):
+        snap = build_snapshot(self.h)
+        if tag == "ucs_r1_standoff":
+            return self.h._r1_entry_region.snapshot(self.h, snap)
+        return snap
+
     def move(self, ends, tag, grip=None, finger=0.04, entity=None, approach=None, seed_goal=None, goal_near=False,
              retreat=False, keep_ends=None):
         """One segment to the first reachable end candidate. Returns the ExecResult of the executed certified path
@@ -72,7 +78,7 @@ class TraceMotion:
         while True:
             h.carve_robot()
             h._clear_held_ghost()              # the held object's own volume (unlabelled map remains) is no obstacle
-            snap = build_snapshot(h)
+            snap = self._snapshot(tag)
             req = self.request(snap, ends, tag, finger, entity, approach, slow, "straight", keep_ends)
             resp = self.plan(req, snap, finger)
             r = resp.result
@@ -250,7 +256,7 @@ class TraceMotion:
         holding = entity_of(h, h.held) if h.held is not None else None
         if vw["holding"] != holding or np.abs(np.asarray(vw["start_q"]) - h.rb.q()[:7]).max() > self.cfg["q_tol"]:
             return False
-        now = build_snapshot(h)
+        now = self._snapshot(req.meta["tag"])
         if vw["scene_version"] == now.version:
             return True
         from traceplan.scene import changed_inside
@@ -290,7 +296,7 @@ class TraceMotion:
     def defect(self, req, resp, res):
         """A stop on a certified path, with one of three explanations (DESIGN §3.7)."""
         h, i = self.h, res.info
-        expl = "scene_changed" if build_snapshot(h).version != resp.valid_while["scene_version"] else \
+        expl = "scene_changed" if self._snapshot(req.meta["tag"]).version != resp.valid_while["scene_version"] else \
             "tracking_left_tube" if i["ratio_max"] > 1.0 else "geometry_disagreement"
         self.counts["stops"][res.status] += 1
         h.log("guard_defect", request_id=req.request_id, path_index=i.get("step"), kind=res.status,

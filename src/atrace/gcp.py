@@ -188,11 +188,15 @@ class GripStateObserver:
     release, so the wide-open plateau following a disturbance cannot look held.
     The visual site and pad extents use the tool frame (x across the jaws).
     """
-    def __init__(self, pad_z, pad_y, carried_at_handoff=False, *, legacy=False):
+    def __init__(self, pad_z, pad_y, carried_at_handoff=False, *, legacy=False,
+                 compact_rotary=False, free_reference=False):
         self.pad_z = tuple(float(z) for z in pad_z)
         self.pad_y = float(pad_y)
         self.carried_at_handoff = bool(carried_at_handoff)
         self.legacy = legacy
+        if not legacy:
+            self.compact_rotary = compact_rotary
+            self.free_reference = free_reference
         self.previous_gap = None
         self.last_supported_width = None
         self.widening = False
@@ -200,13 +204,46 @@ class GripStateObserver:
         self.blind_ticks = 0
         self.held = False
 
+    def _free_section_support(self, across, reference, gap, x, change):
+        """Retain the visible cross-section as the closing pads hide its two edges."""
+        if len(reference) < 3:
+            return False
+        if len(across) >= 3:
+            edges = np.quantile(across, [.02, .98])
+            width = edges[1] - edges[0]
+            if (.003 <= width <= gap - .004 and abs(edges.mean() - x) < .006
+                    and np.max(np.min(abs(reference[:, None] - edges), axis=0)) < .0035):
+                # Both optical edges existed together in the registered section
+                # before the encoder reached its blocked plateau.
+                self.section_width = width
+                self.section_age = 0
+        if self.section_age > 14 or abs(change) > .0015 or abs(x) > .5 * gap:
+            return False
+        tolerance = min(.006, max(.002, .18 * gap))
+        if abs(self.section_width - gap) > tolerance:
+            return False
+        # At least one registered surface must reach the inside of a pad at
+        # this tick. An earlier detached, out-of-plane section is insufficient.
+        distance = abs(abs(reference) - .5 * gap)
+        return np.count_nonzero(distance <= tolerance) >= 2
+
     def retains_grip(self, requested_width, gap):
         """Check this tick's encoders before transporting the previous grasp."""
-        threshold = .004 if getattr(self, "legacy", True) else .0025
+        threshold = self._closure_threshold(gap)
         return (self.held and gap > requested_width + threshold and
                 gap >= .95 * getattr(self, "rigid_grasp_gap", 0.) - .004 and
                 self.previous_gap is not None and abs(gap - self.previous_gap) <= .0045
                 and not self.widening)
+
+    def _closure_threshold(self, gap):
+        if getattr(self, "legacy", True):
+            return .004
+        if (getattr(self, "free_reference", False) and self.held and gap < .009 and
+                self.previous_gap is not None and abs(gap-self.previous_gap) < .0006):
+            # A confirmed thin wall needs little compression. Check against
+            # encoder resolution while its measured width stays stationary.
+            return .0005
+        return .0025
 
     def update(self, requested_width, gap, site_eef, visible, *, observed_eef=None, reference_eef=None):
         legacy = getattr(self, "legacy", True)  # snapshots from earlier smoke runs
@@ -216,6 +253,7 @@ class GripStateObserver:
             # the current encoder obstruction and site before reporting it.
             self.stable_ticks, self.held = (2 if legacy else 3), True
             self.last_supported_width = gap
+        closure_threshold = self._closure_threshold(gap)
         self.previous_gap = gap
         self.blind_ticks = 0 if visible else self.blind_ticks + 1
         # Calibrated on a disjoint development set. These tolerances describe
@@ -225,7 +263,7 @@ class GripStateObserver:
         at_pads = (abs(x) <= max(0., gap/2) + .006 and abs(y) <= self.pad_y + .014
                    and self.pad_z[0] - .014 <= z <= self.pad_z[1] + .014)
         obstruction = gap - requested_width
-        obstructed = obstruction > (.004 if legacy else .0025)
+        obstructed = obstruction > closure_threshold
         if not obstructed:
             self.last_supported_width = None
             self.widening = False
@@ -239,6 +277,8 @@ class GripStateObserver:
             # section only after the two pad faces actually stop approaching.
             stable = stable and abs(change) <= .00015
         required = 2 if legacy else 3
+        if not legacy and getattr(self, "free_reference", False):
+            self.section_age = getattr(self, "section_age", 100) + 1 if obstructed else 100
         if not legacy and (reference_eef is not None or hasattr(self, "pad_evidence_age")):
             self.pad_evidence_age = 1 + getattr(self, "pad_evidence_age", 100)
             if requested_width > gap + .003:
@@ -268,23 +308,38 @@ class GripStateObserver:
                         deep_section = min(y-low, high-y) < .25 * (high-low)
                     else:
                         deep_section = False
-                margin = .002 if reference_eef is not None and gap >= .009 and not deep_section else .014
+                compact = getattr(self, "compact_rotary", False)
+                margin = .002 if compact and gap >= .009 and not deep_section else .014
                 patch = points[(np.abs(points[:, 1]) <= self.pad_y + margin)
                                & (points[:, 2] >= self.pad_z[0] - margin)
                                & (points[:, 2] <= self.pad_z[1] + margin), 0]
                 across = patch[np.abs(patch) <= gap/2 + .004]
+                free_template = getattr(self, "free_reference", False) and reference_eef is not None
+                if reference_eef is not None:
+                    reference = np.asarray(reference_eef).reshape(-1, 3)
+                    ref_x = reference[(np.abs(reference[:, 1]) <= self.pad_y + margin)
+                                      & (reference[:, 2] >= self.pad_z[0] - margin)
+                                      & (reference[:, 2] <= self.pad_z[1] + margin), 0]
+                hidden_section = free_template and self._free_section_support(across, ref_x, gap, x, change)
                 if len(across) >= 3:
                     if gap < .009:
                         # A thin edge can project entirely to one side of its
                         # centre within the depth/encoder resolution.
                         supported_site = abs(np.median(across)) <= max(.002, .35 * gap)
-                        if reference_eef is None and not supported_site:
+                        if (reference_eef is None or free_template) and not supported_site:
                             # A thin grasped wall presents mostly its camera-facing
                             # surface. Several points on its central edge, with
                             # the measured handoff site between the jaws, still
                             # explain a stable blocked closure.
                             central = np.abs(across) < min(.002, .25 * gap)
                             supported_site = abs(x) < .5 * gap and np.count_nonzero(central) >= 3
+                        if free_template and not supported_site and len(ref_x) >= 3:
+                            sides = np.array([-.5*gap, .5*gap])
+                            tolerance = .30 * gap
+                            on_pad = (abs(across[:, None]-sides) <= tolerance).sum(axis=0)
+                            reference_edges = abs(ref_x[:, None]-sides).min(axis=0)
+                            supported_site = (abs(x) <= .5*gap and on_pad.max() >= 3 and
+                                              np.all(reference_edges <= tolerance))
                     else:
                         # Surface returns need not hit the steel pad faces.
                         # Allow an oblique view to miss a few mm of each edge,
@@ -304,10 +359,6 @@ class GripStateObserver:
                             distance = abs(across[:, None]-sides)
                             samples = 2 if len(across) >= 12 else 1
                             seen = (distance <= tolerance).sum(axis=0) >= samples
-                            reference = np.asarray(reference_eef).reshape(-1, 3)
-                            ref_x = reference[(np.abs(reference[:, 1]) <= self.pad_y + margin)
-                                              & (reference[:, 2] >= self.pad_z[0] - margin)
-                                              & (reference[:, 2] <= self.pad_z[1] + margin), 0]
                             predicted = (abs(ref_x[:, None]-sides) <= tolerance).sum(axis=0) >= samples
                             bilateral = seen.any() and np.all(seen | (predicted & (distance.min(axis=0) <= tolerance+.004)))
                             if bilateral:
@@ -320,6 +371,7 @@ class GripStateObserver:
                                 (seen.any() and self.pad_evidence_age <= 8 and
                                  abs(gap - self.pad_evidence_width) <= .005 and
                                  abs(change) <= .002))
+                supported_site = supported_site or hidden_section
         if obstructed and stable and supported_site:
             self.stable_ticks = min(required, self.stable_ticks + 1)
         else:

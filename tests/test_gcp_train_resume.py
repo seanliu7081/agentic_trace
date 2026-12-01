@@ -1,5 +1,9 @@
 """Training metadata, PPO handoff and full-state restart regressions."""
 import copy
+import json
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -11,11 +15,11 @@ from lrl_train.train_gcp import (ACT_DIM, ROW_DIM, Agent, IMITATION_MODES, IMITA
 
 
 @pytest.mark.parametrize("occupied", [8, 5, 1])
-def test_mode_and_phase_mass_is_independent_of_counts(occupied):
+def test_populated_mode_and_phase_mass_is_independent_of_counts(occupied):
     modes, phases = [], []
     for mode in range(occupied):
         for phase in range(1 + mode % len(IMITATION_PHASES)):
-            repeats = 1 + mode + 3 * phase
+            repeats = 16 + (mode + 3 * phase) % 5
             modes.extend([mode] * repeats)
             phases.extend([phase] * repeats)
     modes = torch.tensor(modes)
@@ -29,6 +33,56 @@ def test_mode_and_phase_mass_is_independent_of_counts(occupied):
         for phase in present:
             assert weights[rows & (phases == phase)].sum().item() == pytest.approx(1 / (occupied * len(present)))
     assert len(IMITATION_MODES) == 8
+
+
+def test_short_phase_keeps_its_mass_across_rollout_minibatches():
+    modes = torch.zeros(3072, dtype=torch.long)
+    phases = torch.zeros_like(modes)
+    phases[:4] = 1
+    phases[4] = 2
+    weights = mode_phase_weights(modes, phases, torch.float64)
+    assert weights.mean() == pytest.approx(1.)
+    ordinary = weights[phases == 0].sum()
+    assert weights[:4].sum() == pytest.approx(ordinary)
+    assert weights[4] == pytest.approx(ordinary / 4)
+
+
+def test_bc_loss_independent_of_minibatch_partition_with_sparse_pairs():
+    args = arguments(["--preset", "all_5_families", "--device", "cpu", "--bc-epochs", "1"])
+    agent = Agent()
+    optimizer = torch.optim.SGD(agent.parameters(), lr=0.)
+    n = 32
+    group = torch.zeros(n, dtype=torch.long)
+    phase = (torch.arange(n) < 4).long()
+    valid = torch.arange(n) < 7
+    labels = torch.zeros(n, ACT_DIM)
+    labels[:, 7] = torch.where(phase.bool(), 1., -1.)
+    batch = dict(rows=torch.zeros(n, ROW_DIM), labels=labels, mode=group, phase=phase,
+                 has_alternate=valid, alternate_goal=torch.zeros(n, 16), alternate_label=-labels,
+                 alternate_mode=torch.where(valid, group, -1), alternate_phase=torch.where(valid, phase, -1))
+    args.minibatch = n
+    full = update(agent, optimizer, batch, "cpu", args, 1., bc_only=True)
+    args.minibatch = 4
+    assert update(agent, optimizer, batch, "cpu", args, 1., bc_only=True) == pytest.approx(full)
+
+
+def test_zero_ppo_limit_finishes_both_warmup_stages(tmp_path):
+    # The learner forks its rendering pool before initializing CUDA or EGL.
+    # Exercise its normal CLI in a fresh process even when pytest already rendered a scene.
+    subprocess.run(
+        [sys.executable, "-m", "lrl_train.gcp_device_scope", "--gpus", "1", "--",
+         sys.executable, "-m", "lrl_train.train_gcp", "--preset", "all_5_families", "--gpus", "1",
+         "--workers", "1", "--device", "cpu", "--out", str(tmp_path), "--horizon", "4",
+         "--bc-steps", "2", "--dagger-steps", "2", "--steps", "0", "--rollout", "2",
+         "--bc-epochs", "1", "--archive-minutes", "0"],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True)
+    report = json.loads((tmp_path / "training.json").read_text())
+    assert report["warmup_complete"] and report["teacher_steps"] == report["dagger_steps"] == 2
+    assert report["ppo_updates"] == report["total_ppo_steps"] == 0
+    assert report["ppo_transitions_per_wall_s"] is None and report["wall_budgets"] == {}
+    assert (tmp_path / "policy.pt").is_file()
+    records = [json.loads(line) for line in (tmp_path / "updates.jsonl").read_text().splitlines()]
+    assert [r["phase"] for r in records] == ["teacher_bc", "dagger"]
 
 
 def test_mirrored_contact_mode_phase_and_one_time_grasp_credit():

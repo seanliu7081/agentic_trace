@@ -1,4 +1,4 @@
-"""Privileged action-space search for a stalled axial pinch in the simulator."""
+"""Local pressure and twist regulation for a stalled cylindrical pinch."""
 from dataclasses import dataclass
 
 import mujoco
@@ -58,17 +58,20 @@ class RotaryMPC:
     last_search: int = -100
     releasing: bool = False
 
+    @staticmethod
+    def _preload(env, rotation):
+        # A fixed pad load and a signed twist define the initial pinch.
+        sign = np.sign(env.contract.target_rot_rad)
+        axis = rotation.T @ env.axis
+        jaw = np.array([1., 0., 0.]) - axis * axis[0]
+        jaw /= max(1.e-8, np.linalg.norm(jaw))
+        load = .55 * jaw + .35 * sign * np.cross(axis, -jaw)
+        return np.r_[load, .85 * sign * axis, 1., -.7]
+
     @classmethod
     def acquire(cls, env):
         rotation, position = env.fast_rb.eef_pose()
-        # Start the sampler with a side load, a tangent load and an axial
-        # twist. Each component is an action fraction and competes in simulation.
-        sign = np.sign(env.contract.target_rot_rad)
-        twist_axis = rotation.T @ env.axis
-        dominant = int(np.argmax(np.abs(twist_axis)))
-        proposal = np.array([-.55, -.35 * sign, 0., 0., 0., 0., 1., -.7])
-        proposal[3 + dominant] = .85 * np.sign(twist_axis[dominant]) * sign
-        return cls(rotation.copy(), position.copy(), env.progress()[1], proposal,
+        return cls(rotation.copy(), position.copy(), env.progress()[1], cls._preload(env, rotation),
                    np.random.default_rng(11))
 
     @staticmethod
@@ -101,7 +104,8 @@ class RotaryMPC:
         peak = slip = shift = uncertainty = 0.
         opposed = 0
         rotation, position = robot.eef_pose()
-        for _ in range(8):
+        horizon = 12
+        for _ in range(horizon):
             action = _protect(env, command, rotation, position, robot.finger_opening(), anchor)
             _advance(robot, core, action, rotation, position)
             peak = max(peak, robot.last_substep_max_pen_m)
@@ -131,39 +135,36 @@ class RotaryMPC:
         score = (progress + .27 * direction * data.qvel[planner.dadr]
                  - .7 * max(0., np.linalg.norm(position - contact) - .035)
                  - 60. * max(0., peak - .00085)
-                 + .001 * (opposed / 8. - 1.) - .032 * max(0., slip - .28)
+                 + .001 * (opposed / horizon - 1.) - .032 * max(0., slip - .28)
                  - 15. * max(0., shift - .012))
         if loaded:
             if detached and abs(goal - current) > .30:
                 score -= .45
             score -= .65 * max(0., uncertainty - .32)
-        return score
+        return score - .020 * np.mean((command - self.proposal)**2)
 
     def _choose(self, env, planner, current, anchor):
         planner.robot.set_penetration_pairs(env.pairs)
         mujoco.mj_getState(env.m, env.d, planner.state, planner.state_spec)
-        count = 84
-        candidates = self.rng.uniform(-1., 1., (count, 8))
-        candidates[:, 6] = 1.
-        candidates[:count//2] = np.clip(self.proposal + self.rng.normal(0., .28, (count//2, 8)), -1., 1.)
-        candidates[:5] = self.proposal
-        candidates[:, 7] = self.rng.uniform(-1., -.3, count)
-        candidates[:count//3, 7] = -1.
-        candidates[:3] = self.proposal
-        candidates[:3, 7] = [-1., -.74, -.5]
-        scores = [self._score(env, planner, a, current, anchor) for a in candidates]
-        index = int(np.argmax(scores))
-        best, score = candidates[index], scores[index]
-        # A separate deterministic stream refines the winning load without
-        # consuming observation noise, layout randomness or the next broad search.
-        local = np.random.default_rng(3107 + env.steps)
-        neighbours = np.clip(best + local.normal(0., .16, (16, 8)), -1., 1.)
-        neighbours[:, 7] = np.minimum(neighbours[:, 7], -.3)
-        for candidate in neighbours:
-            value = self._score(env, planner, candidate, current, anchor)
-            if value > score:
-                best, score = candidate, value
-        return best.copy()
+        rotation, _ = env.fast_rb.eef_pose()
+        direction = np.sign(env.contract.target_rot_rad)
+        axis = rotation.T @ env.axis * direction
+        preload = self._preload(env, rotation)
+        twist = env.axis @ mat_to_rotvec(rotation @ self.grip_rotation.T)
+        slip = direction * (twist - (current - self.grip_angle))
+        preload[3:6] = axis * np.clip(.85 - 1.8 * slip, .20, .85)
+        # Probe only a small change of pad pressure or axial torque. Every
+        # candidate has the same pad, insertion depth, and torque direction.
+        candidates = [preload]
+        for change in (-.08, .08):
+            pressure = preload.copy()
+            pressure[:3] *= 1. + change
+            torque = preload.copy()
+            torque[3:6] += change * axis
+            candidates.extend((pressure, torque))
+        scores = np.array([self._score(env, planner, cmd, current, anchor) for cmd in candidates])
+        weights = np.exp((scores - scores.max()) / .025)
+        return np.average(candidates, axis=0, weights=weights)
 
     def action(self, env, planner):
         rotation, position = env.fast_rb.eef_pose()

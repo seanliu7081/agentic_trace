@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import ndimage
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 UNKNOWN, FREE, OCC = -1, 0, 1
@@ -78,6 +79,7 @@ class ObjectModel:
     views: list = field(default_factory=list)
     held: bool = False
     prompts: list = field(default_factory=list)      # all of S1's segmenter prompts for it (category = the first)
+    voxel_labels: bool = False                  # exact cloud and occupancy share temporary target labels
 
     def add_points(self, pts, max_points=40000):
         pts = np.asarray(pts, float)
@@ -180,6 +182,7 @@ class SceneMap:
         self.shape = tuple(int(x) for x in np.ceil((np.asarray(hi, float) - self.lo) / res))
         self.hi = self.lo + np.array(self.shape) * res
         self.state = np.full(self.shape, UNKNOWN, np.int8)
+        self.inferred = np.zeros(self.shape, bool)
         self.label = np.zeros(self.shape, np.int16)
         self.shadow = np.zeros(self.shape, np.int16)
         self.skin = np.zeros(self.shape, bool)        # voxels straddling / just in front of an observed surface
@@ -236,10 +239,10 @@ class SceneMap:
         vi = v[idx].astype(int)
         d = frame.depth[vi, ui]
         zz = z[idx]
-        cur = st[idx]
-        carve = ((cur != OCC) & (zz < d - 1.5 * self.res)) | ((cur == OCC) & (zz < d - 3.0 * self.res))
+        carve = zz < d - 1.5 * self.res
         sel = idx[carve]
         st[sel] = FREE
+        self.inferred.reshape(-1)[sel] = False
         lb[sel] = 0
         # skin: voxels the carving test leaves unknown only because an observed surface passes through or
         # right behind them; their obstacle content is that surface, which the point cloud represents exactly
@@ -252,7 +255,9 @@ class SceneMap:
             behind = rmask[vi, ui] & (zz >= d - 1.5 * self.res) & (st[idx] == UNKNOWN)
             c = self.centers[idx]
             ok_z = (c[:, 2] > z_min) | ((c[:, 0] < x_max) & (c[:, 2] > z_min_base))
-            st[idx[behind & ok_z]] = FREE
+            free = idx[behind & ok_z]
+            st[free] = FREE
+            self.inferred.reshape(-1)[free] = False
         mask = frame.robot_mask
         if extra_mask is not None:
             mask = mask | extra_mask
@@ -279,32 +284,62 @@ class SceneMap:
         """Remove earlier cloud points this view sees through (they are gone), then add this view's points."""
         H, W = frame.depth.shape
         dmin = ndimage.minimum_filter(np.where(np.isfinite(frame.depth), frame.depth, 0.0), size=3)
-        chunks = []
-        for c in self._chunks:
-            if len(c) == 0:
-                continue
-            uv, z = frame.project(c)
-            u = np.floor(uv[:, 0])
-            v = np.floor(uv[:, 1])
-            inb = (z > 0.03) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
-            gone = np.zeros(len(c), bool)
-            ii = np.nonzero(inb)[0]
-            ui, vi = u[ii].astype(int), v[ii].astype(int)
-            gone[ii] = (~mask[vi, ui]) & (z[ii] < dmin[vi, ui] - 0.006)
-            chunks.append(c[~gone])
         tz = getattr(self, "visual_table_z", None)
         tz = self.table_z if tz is None else tz
         keep = np.all((pts >= self.lo) & (pts < self.hi), axis=1)
         if tz is not None:
             keep &= pts[:, 2] > tz + 0.003
-        chunks.append(voxel_down(pts[keep], 0.003))
-        self._chunks = chunks
+        observed = pts[keep]
+        fresh = self._downsample_cloud(observed)
+        old_pts = np.concatenate(self._chunks) if self._chunks else np.empty((0, 3))
+        gone = np.zeros(len(old_pts), bool)
+        if len(old_pts):
+            uv, z = frame.project(old_pts)
+            u = np.floor(uv[:, 0])
+            v = np.floor(uv[:, 1])
+            inb = (z > 0.03) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            ii = np.nonzero(inb)[0]
+            ui, vi = u[ii].astype(int), v[ii].astype(int)
+            gone_vis = (dmin[vi, ui] > 0.03) & (z[ii] < dmin[vi, ui] - 0.006)
+            gone[ii] = gone_vis
+            occ_rob = mask[vi, ui] & ~gone_vis
+            if gone_vis.any() and occ_rob.any():
+                subset = ii[gone_vis | occ_rob]
+                tree = cKDTree(old_pts[subset])
+                graph = tree.sparse_distance_matrix(tree, 0.015, output_type="coo_matrix")
+                n, component = connected_components(graph, directed=False)
+                counts = np.bincount(component[gone[subset]], minlength=n)
+                hidden = subset[~gone[subset] & (counts[component] >= 5)]
+                if len(hidden) and len(observed):
+                    distance, _ = cKDTree(observed).query(old_pts[hidden])
+                    hidden = hidden[distance > 0.008]
+                gone[hidden] = True
+        self._chunks = [old_pts[~gone], fresh]
+        if gone.any():
+            removed = np.ravel_multi_index(self.index(old_pts[gone]).T, self.shape)
+            surviving = np.ravel_multi_index(self.index(np.concatenate(self._chunks)).T, self.shape)
+            empty = np.setdiff1d(removed, surviving)
+            orphan = empty[(self.state.flat[empty] == OCC) & (self.label.flat[empty] == 0)]
+            self.state.flat[orphan] = FREE
+            self.inferred.flat[orphan] = False
         self.cloud_version += 1
+
+    def _downsample_cloud(self, pts):
+        # A 3 mm sampling cell can straddle two occupancy cells. Retain a witness in each
+        # measured occupancy cell so that a later observation can remove its stale occupancy.
+        sampled = voxel_down(pts, 0.003)
+        if len(sampled) == len(pts):
+            return sampled
+        cells = np.ravel_multi_index(self.index(pts).T, self.shape)
+        occupied, first = np.unique(cells, return_index=True)
+        sampled_cells = np.ravel_multi_index(self.index(sampled).T, self.shape)
+        missing = ~np.isin(occupied, sampled_cells)
+        return np.concatenate((sampled, pts[first[missing]]))
 
     def merge_cloud(self):
         if len(self._chunks) > 1 or (self._chunks and len(self.cloud) != len(self._chunks[0])):
             allp = np.concatenate(self._chunks, 0) if self._chunks else np.zeros((0, 3))
-            self._chunks = [voxel_down(allp, 0.003)]
+            self._chunks = [self._downsample_cloud(allp)]
         self.cloud = self._chunks[0] if self._chunks else np.zeros((0, 3))
 
     def carve_points(self, pts, radius):
@@ -324,6 +359,7 @@ class SceneMap:
         clear = m & (self.state == UNKNOWN)
         if clear.any():                  # a new version only when the geometry changed (TRACE certificates key on it)
             self.state[clear] = FREE
+            self.inferred[clear] = False
             self._touch()
 
     def carve_hulls(self, hulls):
@@ -342,7 +378,9 @@ class SceneMap:
             if len(sel):
                 st = self.state[sel[:, 0], sel[:, 1], sel[:, 2]]
                 keep = st != OCC
-                self.state[sel[keep, 0], sel[keep, 1], sel[keep, 2]] = FREE
+                ix = tuple(sel[keep].T)
+                self.state[ix] = FREE
+                self.inferred[ix] = False
                 changed = True
         if changed:
             self._touch()
@@ -365,7 +403,9 @@ class SceneMap:
             sel = sub[inside(self.lo + (sub + 0.5) * self.res)]
             if len(sel):
                 free = self.label[sel[:, 0], sel[:, 1], sel[:, 2]] == 0
-                self.state[sel[free, 0], sel[free, 1], sel[free, 2]] = FREE
+                ix = tuple(sel[free].T)
+                self.state[ix] = FREE
+                self.inferred[ix] = False
         removed = 0
         chunks = []
         for ch in self._chunks:
@@ -387,7 +427,7 @@ class SceneMap:
         ok = self.inside(idx)
         if not ok.any():
             return
-        self._chunks.append(voxel_down(pts[ok], 0.003))
+        self._chunks.append(self._downsample_cloud(pts[ok]))
         self.cloud_version += 1
         self.merge_cloud()
         ii = tuple(idx[ok].T)
@@ -398,6 +438,7 @@ class SceneMap:
     def clear_label(self, oid):
         sel = (self.label == oid) | (self.shadow == oid)
         self.state[sel] = FREE
+        self.inferred[sel] = False
         self.label[sel] = 0
         self.shadow[sel] = 0
         self._touch()
@@ -458,9 +499,47 @@ class SceneMap:
         self.shadow[unk] = obj.oid
         self._touch()
 
+    def _infer_table_solids(self):
+        """Fill occluded columns of compact measured surfaces above the support plane."""
+        self.inferred.fill(False)
+        if self.table_z is None:
+            return
+        tz = getattr(self, "visual_table_z", None)
+        tz = self.table_z if tz is None else tz
+        k0 = int(np.clip(self.layer(tz), 0, self.shape[2] - 2))
+        k_lo = min(k0 + 3, self.shape[2])
+        k_hi = int(np.clip(self.layer(tz + .30), k_lo + 1, self.shape[2]))
+        if k_lo >= k_hi:
+            return
+        band = self.state[:, :, k_lo:k_hi] == OCC
+        tall = (self.state[:, :, k_hi:] == OCC).any(axis=2)
+        neighbors = np.ones((3, 3), bool)
+        components, _ = ndimage.label(band.any(axis=2), structure=neighbors)
+        free = (self.state[:, :, k0 + 1:k_hi] == FREE).any(axis=2)
+        for component, bounds in enumerate(ndimage.find_objects(components), 1):
+            if any(axis.stop - axis.start > 20 for axis in bounds):
+                continue
+            # One-cell border lets closing bridge isolated sampling gaps at a curved edge.
+            roi = tuple(slice(max(0, axis.start - 1), min(n, axis.stop + 1))
+                        for axis, n in zip(bounds, self.shape[:2]))
+            mask = components[roi] == component
+            if mask.sum() > 220 or tall[roi][mask].any():
+                continue
+            top = np.where(mask, k_hi - 1 - band[roi][:, :, ::-1].argmax(axis=2), -1)
+            envelope = ndimage.binary_dilation(mask, structure=neighbors)
+            closed = ndimage.grey_closing(top, size=(3, 3), mode="constant", cval=-1)
+            top = np.where(envelope & ~free[roi], np.maximum(top, closed), top)
+            for i, j in np.argwhere(top > k0 + 1):
+                x, y, k = i + roi[0].start, j + roi[1].start, top[i, j]
+                if (self.state[x, y, k0 + 1:k - 1] == FREE).any():
+                    continue
+                column = (x, y, slice(k0 + 1, k))
+                self.inferred[column] |= (self.state[column] == UNKNOWN) & ~self.skin[column]
+
     def finalize(self):
         """Shadow attribution + free-above assumption. Call after a batch of integrations."""
         self.merge_cloud()
+        self._infer_table_solids()
         st, lab = self.state, self.label
         shadow = np.zeros_like(lab)
         cur = np.zeros(self.shape[:2], np.int16)
@@ -488,11 +567,13 @@ class SceneMap:
             self.state[zone] = FREE
             self.label[zone] = 0
             self.shadow[zone] = 0
+        self.inferred[self.state != UNKNOWN] = False
         self._touch()
 
     # ------------------------------------------------------------ queries
     def obstacles(self, exclude=(), include_unknown=True):
-        obs = self.state == OCC
+        solid = (self.state == OCC) | self.inferred
+        obs = solid.copy()
         if include_unknown:
             obs = obs | (self.state == UNKNOWN)
         if self.table_z is not None:
@@ -502,10 +583,10 @@ class SceneMap:
             tz = self.visual_table_z if getattr(self, "visual_table_z", None) is not None else self.table_z
             k0 = int(np.clip(self.layer(tz), 0, self.shape[2] - 2))
             obs[:, :, :k0] = False
-            above = (self.state[:, :, k0 + 1] == OCC)
+            above = solid[:, :, k0 + 1]
             obs[:, :, k0] &= above
         for oid in exclude:
-            obs &= ~((self.label == oid) & (self.state == OCC))
+            obs &= ~((self.label == oid) & solid)
             obs &= ~(self.shadow == oid)
         return obs
 
@@ -641,7 +722,8 @@ class NearField:
         self._struct_ver = None
 
     def _labels(self, scene):
-        key = (id(scene), scene.cloud_version,
+        voxel_oids = tuple(oid for oid, obj in self.objects.items() if getattr(obj, "voxel_labels", False))
+        key = (id(scene), scene.cloud_version, scene.version if voxel_oids else None, voxel_oids,
                tuple((oid, len(m.points), bool(m.held), float(m.points[:, 0].sum()) if len(m.points) else 0.0)
                      for oid, m in sorted(self.objects.items())))
         if key == self._lab_key:
@@ -653,12 +735,21 @@ class NearField:
         for oid, m in self.objects.items():
             if len(m.points) == 0 or len(cloud) == 0 or getattr(m, "virtual", False):
                 continue
+            if oid in voxel_oids:
+                continue
             d = m.surface_distance(cloud)
             sel = d < best
             lab[sel] = oid
             best[sel] = d[sel]
             if m.held:
                 held.append(oid)
+        if voxel_oids:
+            idx = scene.index(cloud)
+            valid = scene.inside(idx)
+            grid_lab = np.zeros_like(lab)
+            grid_lab[valid] = scene.label[tuple(idx[valid].T)]
+            sync = np.isin(grid_lab, voxel_oids)
+            lab[sync] = grid_lab[sync]
         self.held = tuple(held)
         self.cloud, self.lab = cloud, lab
         self._lab_key = key
@@ -675,7 +766,7 @@ class NearField:
             ok = scene.inside(idx)
             has = np.zeros(scene.shape, bool)
             has[tuple(idx[ok].T)] = True
-            self._cube_base = ((scene.state == UNKNOWN) & ~scene.skin) | ((scene.state == OCC) & ~has)
+            self._cube_base = (((scene.state == UNKNOWN) | scene.inferred) & ~scene.skin) | ((scene.state == OCC) & ~has)
         ex = tuple(sorted(set(int(e) for e in exclude) | set(self.held)))
         fk = None if not free_near else tuple((len(q), round(float(r), 4), round(float(np.asarray(q).sum()), 3), t)
                                               for q, r, t in free_near)
@@ -686,7 +777,7 @@ class NearField:
         keep = ~np.isin(self.lab, ex) if ex else np.ones(len(self.lab), bool)
         cubes = scene.obstacles(ex) & self._cube_base
         if not unknown:
-            cubes &= scene.state != UNKNOWN          # unobserved space is not an obstacle here (inferred solids stay)
+            cubes &= (scene.state != UNKNOWN) | scene.inferred
         if ignore_box is not None:
             lo, hi, ztop = ignore_box
             c = self.cloud

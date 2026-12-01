@@ -76,7 +76,7 @@ class Frame:
 class SimRobot:
     """Wraps a loaded Libero10-Collision env; exposes only policy-legal I/O."""
 
-    def __init__(self, env, image_size=512, on_step=None):
+    def __init__(self, env, image_size=512, on_step=None, sync_camera=False):
         self.env = env
         self.sim = env.sim
         self.m = env.sim.model._model
@@ -86,6 +86,7 @@ class SimRobot:
         self.ctrl.use_delta = False          # absolute EEF pose channel (user-approved D1)
         self.model = RobotModel(self.m, self.d)
         self.size = int(image_size)
+        self.sync_camera = sync_camera
         self.on_step = on_step
         self.steps = 0
         self.grip_cmd = -1.0
@@ -157,6 +158,11 @@ class SimRobot:
 
     # ------------------------------------------------------------------ cameras
     def capture(self, camera=HEAD_CAMERA):
+        if self.sync_camera:
+            # After mj_step the encoders already include the last integration substep.
+            # Synchronize the renderer's rigid transforms with that state without advancing time.
+            mujoco.mj_kinematics(self.m, self.d)
+            mujoco.mj_camlight(self.m, self.d)
         size = self.size
         cid = self._cam_id[camera]
         rgb, depth = self.sim.render(width=size, height=size, camera_name=camera, depth=True)
