@@ -1,0 +1,55 @@
+# 实现 v4_capture 增量锚点模式
+
+在 /workspace/agentic_trace 中实现 --placement v4_capture。让 Astra 在同一个 execute 请求里指出可见特征、给出估计的世界坐标并提交原生 6D 动作队列。执行器用同帧 RGB-D 校正依赖该特征的绝对位置。用三局冒烟观察能否省下单独的 measure 轮次，以及校正后物体最终落在哪里。
+
+### 一、实现范围
+
+- --capture-parts anchor 为默认配置，只做首次反投影。显式传 --capture-parts anchor,refine 才开启腕摄精修。两种配置都要可用。
+- 以冻结 P2.2 构建 2262a4b5a668b040 为基准。保留 src/atrace/v3_trace.py、v3_protocol.py、v3_measure.py 原文件。新逻辑放在 src/atrace/{v4_protocol,anchor,v4_capture}.py，只在 harness.py 和 scripts/run_episode.py 接入 V4。沿用 V3 的物理 GPU/EGL 映射、sync_camera、--motion trace、--model gpt-6.2-astra --effort high。
+- V4 使用自己的请求与队列入口。复用 V3 的 schema 生成器、validate_contract 和 V3Motion.execute。保留候选顺序、接触柔顺控制、实时包络、碰撞护栏与 checkpoint 语义。
+
+### 二、Astra 协议与指令
+
+在现有 segment schema 上增加必填且可为 null 的 anchor。保留 execute 的 1–24 段队列，以及 measure、finish、blocked 原有的空队列规则。一个锚点的首段和后续段示例如下。
+
+首段    {"id":"a1","kind":"place","view":"external","pixel":[311,274],"believed_xyz_m":[0.02,-0.21,0.94]}
+后续段  {"id":"a1","kind":"place","view":"external","pixel":null,"believed_xyz_m":null}
+
+kind 支持 pick、place、push_pull、turn、planar_push。view 支持 external、wrist。id 长 1–32 字符，仅在本次 execute 内有效。首次声明需要当前图像内的 [u,v] 和三个有限的世界坐标值。后续同一特征复用 id 和首次声明，允许重复填写。换特征就换 id。先校验整份响应中的 anchor，再剥离该字段交给原生校验器，最后按段挂回。契约错误走原有的零物理步 ProtocolRepairError。
+
+在 v3_protocol.INSTRUCTIONS 后追加以下文字。仅在开启 refine 时追加最后一句。
+
+> Each segment has an anchor field. Use null for waypoints independent of a visible feature.
+> When an absolute waypoint depends on a visible feature, give its anchor id, kind, view,
+> pixel on the CURRENT image, and believed_xyz_m, the world position you assumed for
+> that same feature when writing the waypoint. Reuse the id on segments tied to that
+> feature in this batch. Their pixel and believed_xyz_m may be null.
+> Write world-frame grip-site poses as usual. The harness applies an accepted
+> measured-minus-believed translation once to anchored move_to_pose targets.
+> Include the grip-site offset you need for a rim grasp or an off-center carry.
+> Use the existing measure tool when uncertainty about multiple points or surfaces
+> changes the grasp, placement strategy, or orientation.
+>
+> With wrist refinement enabled, the harness may update this translation after
+> transit when the wrist view resolves the same feature.
+
+### 三、初测、执行与反馈
+
+1. 对同批每个 id，在 Astra 实际看到的那一对 head/wrist 帧上只测一次。用 v3_measure._measure_one 的无文本查询 point 路径，直接读取 point_world_m、observed_samples 和 crossview。它已处理有效深度范围 (0.02, 5.0) m、5×5 同面邻域与跨视角投影。
+2. 源像素在 robot_mask 或已有的 frame.meta["held_mask"] 内、深度不可用、同面样本少于 4 个、或 crossview.status 为 conflicting 时，本组偏移取零，记录原因，按原计划和原护栏执行。另一相机有更近物体遮挡时会给出 single_view_unverified，这本身可以接受。几何观测失败不触发协议修复。
+3. 计算 shift_0 = measured_xyz_m - believed_xyz_m。若范数大于 0.08 m，报告 rejected_large_shift、原始两组坐标和零应用偏移。其余通过初测的锚点采用 shift_0。8 cm 在这里限制单次初测修正幅度。
+4. 只在执行副本中，用原始名义 xyz_m + current_shift 更新该 id 下每个 move_to_pose 候选。move_relative、approach、开合爪、wait 和四元数按原契约执行。同一候选始终从原值算一次。实时 TCP 的 8 cm contact 包络继续由 V3Motion.execute 判断，越界走原有候选选择或交还逻辑，不拆段、不放宽到 11 cm。
+5. checkpoint 或中断按 V3 暂停，queue_remaining 返回原始名义目标作上下文。新请求用新图重新声明锚点。每次交还在 execution_feedback.evidence.anchor_reports 汇总本批已处理的 id，覆盖最后一段为 wait 或开爪的情况。每批每个 id 在 capture_log.jsonl 留一条记录。报告包含 id、frame_id、status、believed_xyz_m、measured_xyz_m、applied_shift_m 和 wrist_refined。日志补充 queue、源视图、像素及对应候选。记录是否真正执行，避免把未执行的队尾计入应用次数。
+
+### 四、实验开关 refine
+
+仅在初测已应用、同一 id 的实际选中 transit 返回 arrived、接下来首次 contact 运动有可修正的绝对目标时，才用最新同步腕摄帧尝试一次配准。跳过仅开合爪、等待或全为相对动作的情况。若候选混合了 transit/contact，保留原候选选择。触发时机有歧义就沿用现有偏移。默认 anchor 模式不建配准模板、不额外抓帧。
+
+从初测帧保留锚点附近的非机器人、非手持物表面，用新腕摄观测配准同一局部特征。可复用已有配准算子。至少 20 个内点、RMS ≤ 4 mm、增量 ≤ 2.5 cm，并且可见几何能约束所用的平移方向，才采用 current_shift = shift_0 + delta_refine。只见光滑平面、关键边缘被遮挡或对应不可靠时沿用 shift_0。固定裁剪半径和低 RMS 都不能证明找到了盘心。
+
+### 五、验证与汇报
+
+- 离线覆盖三条路径。① 合法与非法契约、同 id 只测一次、checkpoint 后重新声明。② 正确点选时给 believed_xyz 注入已知偏差，验证 lift 对所有绝对候选只平移一次、相对动作和四元数保持原值。用参数化用例覆盖初测拒绝和另一视角正常遮挡。③ 精修打开时，用有可见边缘的已知帧间位移验证增量，用静止且部分遮挡的平面验证没有 XY 漂移。可复用 tests/test_gcp_step0.py 的几何样例。运行相关既有回归，并核对三个 V3 核心文件与冻结副本一致。
+- 闭环先跑默认 anchor 的三局，对照冻结 P2.2 的同初态记录。T04 用 t04/ep004。Stock 用 libero_goal 的 put_the_bowl_on_the_plate 和 open_the_top_drawer_and_put_the_bowl_inside，均为 init=0。沿用各局存档 args.json 的指令与预算，尤其是 T04 的左右盘指令，以及三局共同的 --max-calls 50 --cap-calls 50 --max-wall 600 --cap-control-s 600。三份记录在 runs/v3_trace_p2_2_compliant_contact_20261201T140930Z/{test/t04/ep004,dev3_final/put_the_bowl_on_the_plate,dev3_final/open_the_top_drawer_and_put_the_bowl_inside}/。评估 refine 的闭环增益时，单列同初态、同预算的 anchor 与 anchor,refine 结果。
+- 表格逐局给出任务成功和十步保持、实际执行的 move_to_pose 段数、其中声明锚点及采用校正的段数和占比、偏移范数、measure 轮次、模型总调用（含协议修复）、策略墙钟。记录原目标在当前实测 TCP 包络内、平移后才越界的候选数。T04 分别报告两只杯的最终杯盘中心水平距离，Stock 盘任务报告碗盘距离，抽屉任务按原生 BDDL 的 In(bowl, top_region) 判成功。抽屉开度如有记录，可作为过程观察。
+- 毫米距离用评估端物体位姿取数。T04 另按原 3 cm 规则复算（水平距离 < 30 mm，同时满足接触和高度条件），标明当前默认是 5 cm。历史 33.9 mm 是白杯落稳后的杯盘距离。该局首轮已测左右盘。将最终落点、像素反投影和腕摄配准分别报告。三局用于功能与开销冒烟，逐局如实记录结果。
